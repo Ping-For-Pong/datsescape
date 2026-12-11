@@ -93,3 +93,25 @@ def bfs_dist(start: Cell, passable: Passable, max_dist: int = 10_000) -> tuple[d
                 dist[n] = dist[c] + 1
                 q.append(n)
     return parent, dist
+
+
+def dijkstra_dist(
+    start: Cell, passable: Passable, cost: Callable[[Cell], float], max_cost: float = 10_000
+) -> tuple[dict[Cell, Cell | None], dict[Cell, float]]:
+    """Как bfs_dist, но с ценой входа в клетку (для осторожных маршрутов раненых мышей)."""
+    parent: dict[Cell, Cell | None] = {start: None}
+    dist: dict[Cell, float] = {start: 0.0}
+    heap = [(0.0, start)]
+    while heap:
+        d, c = heapq.heappop(heap)
+        if d > dist[c] or d >= max_cost:
+            continue
+        for n in neighbors(c):
+            if not passable(n):
+                continue
+            nd = d + cost(n)
+            if nd < dist.get(n, float("inf")):
+                dist[n] = nd
+                parent[n] = c
+                heapq.heappush(heap, (nd, n))
+    return parent, dist

@@ -93,6 +93,7 @@ class World:
     balls: list[dict[str, Any]] = field(default_factory=list)
     _circle: tuple[float, float, float] | None = None
     _circle_turn: int = -100
+    trodden: set[Cell] = field(default_factory=set)  # клетки, где кто-то прошёл без срабатывания ловушки
     blocked: set[Cell] = field(default_factory=set)  # входы в спавны (сервер обрезает путь с reason=spawn)
     exit: Cell | None = None
     mice: list[Mouse] = field(default_factory=list)
@@ -144,6 +145,14 @@ class World:
             self.passable.add(m.pos)
             self.visited.add(m.pos)
         self.enemies = list(arena.get("enemy") or [])
+        # Следы врагов (последние 4 клетки) и позиции мышей: по ним только что прошли без люка.
+        for e in self.enemies:
+            for c in e.get("walked") or []:
+                self.trodden.add(cell(c))
+            if e.get("position") is not None:
+                self.trodden.add(cell(e["position"]))
+        for m in self.mice:
+            self.trodden.add(m.pos)
 
     # --- запросы ---
     def is_free(self, c: Cell) -> bool:

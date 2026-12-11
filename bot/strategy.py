@@ -13,13 +13,15 @@ from pathlib import Path
 
 from .expedition import Expedition
 from .modes import RingRunner, ball_hunt, read_mode
-from .pathfinding import bfs_dist, path_from_tree
+from .pathfinding import bfs_dist, dijkstra_dist, path_from_tree
 from .world import Cell, Mouse, World
 
 log = logging.getLogger("bot.strategy")
 
 ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
-HEAL_BELOW = 50
+HEAL_BELOW = 60  # лечимся заранее: с 50 HP любой люк (−50%) убивает
+LOW_HP = 50  # с таким HP и меньше мышь ходит по проверенным клеткам
+RISK_COST = 4  # цена непроверенной клетки для раненой мыши (проверенная = 1)
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 RETURN_DETOUR = 4  # на сколько шагов можно отклониться за добычей по дороге к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
@@ -42,6 +44,8 @@ class Strategy:
         self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
         self.targets: dict[str, tuple[Cell, int]] = {}  # мышь -> (цель разведки, ход выбора)
         self._frontier: set[Cell] = set()
+        self._ends: set[Cell] = set()  # конечные клетки наших мышей на этом ходу
+        self.temp_block: dict[Cell, int] = {}  # клетка -> до какого хода не заходить (столкновения)
         self._prev_mice: dict[str, Mouse] = {}
         self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
 
@@ -120,6 +124,14 @@ class Strategy:
                 if path and int(mv.get("requested", -1)) == len(path) and steps >= 1:
                     w.mark_trap(path[min(steps, len(path)) - 1], w.turn - 1)
                 continue
+            if path and int(mv.get("requested", -1)) == len(path):
+                # Пройденные клетки проверены (кроме клетки сработавшей ловушки — её помечает mark_trap).
+                for c in path[:steps]:
+                    w.trodden.add(c)
+                if reason == "collision" and steps < len(path):
+                    # Клетку заняли — пару ходов туда не идём и меняем цель.
+                    self.temp_block[path[steps]] = w.turn + 2
+                    self.targets.pop(str(mv.get("mouseId")), None)
             if not path or steps >= len(path) or reason not in ("spawn", "wall"):
                 continue
             if int(mv.get("requested", -1)) != len(path):
@@ -138,6 +150,8 @@ class Strategy:
         self._log_departures(arena)
         self.mode = read_mode()
         self._frontier = w.frontier()
+        # Стоящие на месте мыши (лечение, поворот, нет команды) держат клетку — её тоже считаем занятой.
+        self._ends = {m.pos for m in w.mice}
         alive = {m.id for m in w.mice}
         self.targets = {k: v for k, v in self.targets.items() if k in alive}
         danger = w.ball_danger()
@@ -186,9 +200,17 @@ class Strategy:
             # запомним стену. Без этого мышь, у которой сзади неизвестность, считает себя запертой.
             if c in w.walls or c in w.blocked or c in danger or w.trap_active(c):
                 return False
+            if self.temp_block.get(c, -1) >= w.turn:
+                return False
             return True
 
-        tree, dist = bfs_dist(m.pos, passable, max_dist=SEARCH_RADIUS)
+        if m.hp <= LOW_HP:
+            # Раненая мышь: люк (−50% HP) её убьёт. Предпочитаем клетки, где уже кто-то прошёл.
+            def cost(c: Cell) -> float:
+                return 1.0 if c in w.trodden else RISK_COST
+            tree, dist = dijkstra_dist(m.pos, passable, cost, max_cost=SEARCH_RADIUS * 2)
+        else:
+            tree, dist = bfs_dist(m.pos, passable, max_dist=SEARCH_RADIUS)
         turns_left = ROUND_TURNS - w.turn
         exit_cell, exit_anchor, exit_dist = self._exit
 
@@ -224,7 +246,7 @@ class Strategy:
         # 3. Исследование: граница известной карты, с уклоном к центру (там выход и, судя по
         #    тестам, добыча). Своя клетка не цель: путь к ней пустой и мышь стоит.
         #    Цель держим, пока не дойдём (иначе мышь качается туда-обратно: на тесте 120 ходов).
-        kept = self._kept_target(m, dist, w.turn)
+        kept = self._kept_target(m, dist, w.turn, claimed)
         if kept is not None:
             return self._go(m, tree, kept, claimed, claim_radius=3)
         frontier = [c for c in self._frontier if dist.get(c, 0) > 0 and c not in claimed]
@@ -250,15 +272,16 @@ class Strategy:
             return self._go(m, tree, target, claimed)
         return None
 
-    def _kept_target(self, m: Mouse, dist: dict[Cell, int], turn: int) -> Cell | None:
-        """Прошлая цель разведки, если она ещё имеет смысл."""
+    def _kept_target(self, m: Mouse, dist: dict, turn: int, claimed: set[Cell]) -> Cell | None:
+        """Прошлая цель разведки, если она ещё имеет смысл и её не заняла другая наша мышь."""
         prev = self.targets.get(m.id)
         if prev is None:
             return None
         target, since = prev
         w = self.world
         still_useful = target not in w.passable or target in self._frontier  # неизвестная или граница
-        if dist.get(target, 0) > 0 and still_useful and turn - since <= TARGET_KEEP_TURNS:
+        if (dist.get(target, 0) > 0 and still_useful and target not in claimed
+                and turn - since <= TARGET_KEEP_TURNS):
             return target
         del self.targets[m.id]
         return None
@@ -282,8 +305,13 @@ class Strategy:
 
     def _go(self, m: Mouse, tree: dict, target: Cell, claimed: set[Cell], claim_radius: int = 0) -> dict | None:
         path = path_from_tree(tree, target)[: m.speed]
+        # Две наши мыши не должны заканчивать ход в одной клетке: сервер укоротит пути обеим
+        # (на тесте две мыши так простояли 9 ходов в спавне и потеряли по 90 HP).
+        while path and path[-1] in self._ends:
+            path.pop()
         if not path:
             return None
+        self._ends.add(path[-1])
         tx, ty = target
         for dx in range(-claim_radius, claim_radius + 1):
             for dy in range(-claim_radius, claim_radius + 1):

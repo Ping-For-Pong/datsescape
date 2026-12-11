@@ -261,3 +261,31 @@ def test_departures_are_counted():
                     {"mouseId": "m2", "alive": False, "reason": "dead", "position": [11, 7]}]}
     st.decide(a2)
     assert st.stats["coins"] == 3 and st.stats["evacuated"] == 1 and st.stats["dead"] == 1
+
+
+def test_two_mice_never_share_end_cell():
+    cells = [[x, y] for x in range(0, 12) for y in range(0, 3)]
+    arena = {"roundId": "e", "turnNo": 1, "cells": cells, "walls": [], "coins": [[11, 1, 1]],
+             "mice": [{"id": "a", "position": [5, 0], "speed": 5, "hp": 100, "pocket": {}},
+                      {"id": "b", "position": [5, 2], "speed": 5, "hp": 100, "pocket": {}}]}
+    st = Strategy()
+    st.targets = {"a": ((11, 1), 1), "b": ((11, 1), 1)}  # одна и та же сохранённая цель
+    cmds = st.decide(arena)
+    ends = [tuple(c["path"][-1]) for c in cmds if c.get("path")]
+    assert len(ends) == len(set(ends))
+
+
+def test_wounded_mouse_prefers_trodden_cells():
+    # Два пути одинаковой длины до монеты; верхний проверен, нижний нет.
+    cells = [[x, y] for x in range(0, 5) for y in range(0, 3)]
+    walls = [[1, 1], [2, 1], [3, 1]]
+    arena = {"roundId": "t", "turnNo": 1, "cells": cells, "walls": walls, "coins": [[4, 1, 1]],
+             "enemy": [{"id": "e", "position": [9, 9], "walked": [[1, 0], [2, 0], [3, 0]]}],
+             "mice": [{"id": "a", "position": [0, 1], "speed": 5, "hp": 40, "pocket": {}}]}
+    cmd = Strategy().decide(arena)[0]
+    assert [1, 0] in cmd["path"]
+
+
+def test_heal_at_60():
+    arena = {**ARENA, "mice": [{"id": "a", "position": [10, 7], "hp": 60, "pocket": {"cheese": 1}}]}
+    assert Strategy().decide(arena)[0] == {"id": "a", "heal": 1}
