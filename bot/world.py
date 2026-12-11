@@ -152,6 +152,17 @@ class World:
         self.passable.discard(w)
         self._refresh_frontier((w,))
 
+    def add_passable(self, cells: Iterable[Cell]) -> None:
+        """Пометить пройденные клетки проходимыми (сервер не открывает промежуточные клетки маршрута!)."""
+        changed: list[Cell] = []
+        for v in cells:
+            if v not in self.passable or v in self.walls:
+                self.passable.add(v)
+                self.walls.discard(v)
+                changed.append(v)
+        if changed:
+            self._refresh_frontier(changed)
+
     def update(self, arena: dict[str, Any]) -> None:
         rid = str(arena.get("roundId"))
         if rid != self.round_id:
@@ -210,11 +221,18 @@ class World:
             self._refresh_frontier(changed)
         self.enemies = list(arena.get("enemy") or [])
         # Следы врагов (последние 4 клетки) и позиции мышей: по ним только что прошли без люка.
+        enemy_walked: list[Cell] = []
         for e in self.enemies:
             for c in e.get("walked") or []:
-                self.trodden.add(cell(c))
+                ec = cell(c)
+                self.trodden.add(ec)
+                enemy_walked.append(ec)
             if e.get("position") is not None:
-                self.trodden.add(cell(e["position"]))
+                ep = cell(e["position"])
+                self.trodden.add(ep)
+                enemy_walked.append(ep)
+        if enemy_walked:
+            self.add_passable(enemy_walked)
         for m in self.mice:
             self.trodden.add(m.pos)
 

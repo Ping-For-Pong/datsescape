@@ -33,7 +33,9 @@ RISK_COST = 4.0  # цена непроверенной клетки для ра�
 FRESH_COST = 1.5  # то же для здоровой: отряд сам тянется по чужим и своим следам
 TRAP_COOLDOWN_COST = 25.0  # штраф даже за временно выключенный люк
 ENEMY_ZONE_COST = 4.0  # мягкий штраф за проход рядом с готовым к рывку врагом
-STUCK_WINDOW = 8  # мышь, побывавшая за столько ходов не более чем в 2 клетках, — застряла
+STUCK_WINDOW = 10  # окно для детекта циклов (2–4 ходовых)
+ROOM_STUCK_WINDOW = 16  # если 16 ходов сидим в одной комнате ≤10×10 — блокируем битую границу
+IGNORED_FRONTIER_TTL = 30
 UNKNOWN_EXIT_ETA = 40.0  # оценка пути до выхода, если центр ещё не найден
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
@@ -64,6 +66,7 @@ class Strategy:
         self.temp_block: dict[Cell, int] = {}  # клетка -> до какого хода не заходить (столкновения)
         self._prev_mice: dict[str, Mouse] = {}
         self._checked_bags: dict[str, set[Cell]] = {}  # мышь -> мешки, на которых уже стояли и не взяли
+        self._ignored_frontiers: dict[Cell, int] = {}  # клетка границы -> до какого хода игнорировать (анти-цикл)
         self._stats_round: str | None = None
         self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
         self._exit: tuple[Cell | None, Cell | None, dict[Cell, float]] = (None, None, {})
@@ -129,6 +132,8 @@ class Strategy:
             self._stats_round = str(arena.get("roundId"))
             self.stats = {k: 0 for k in self.stats}
             self._prev_mice = {}
+            self._checked_bags.clear()
+            self._ignored_frontiers.clear()
         now = {m.id: m for m in w.mice}
         moves = {str(mv.get("mouseId")): mv for mv in arena.get("moves") or []}
         for mid, m in self._prev_mice.items():
@@ -183,15 +188,25 @@ class Strategy:
             path = self.last_paths.get(str(mv.get("mouseId")))
             steps = int(mv.get("steps", 0) or 0)
             if reason == "trap" and mv.get("position") is not None:
-                w.mark_trap((int(mv["position"][0]), int(mv["position"][1])), w.turn - 1)
+                trap_pos = (int(mv["position"][0]), int(mv["position"][1]))
+                w.mark_trap(trap_pos, w.turn - 1)
+                if path and int(mv.get("requested", -1)) == len(path) and steps >= 1:
+                    w.add_passable(path[:steps])
                 continue
             if reason == "teleport":
                 if path and int(mv.get("requested", -1)) == len(path) and steps >= 1:
+                    w.add_passable(path[:steps])
                     w.mark_trap(path[min(steps, len(path)) - 1], w.turn - 1)
                 continue
             if path and int(mv.get("requested", -1)) == len(path):
-                for c in path[:steps]:
-                    w.trodden.add(c)
+                walked = path[:steps]
+                if walked:
+                    # Промежуточные клетки пути не приходят в arena["cells"] из-за 180° обзора!
+                    # Если не добавлять их в passable, они остаются «неизвестными» навсегда и создают
+                    # фантомную границу в центре комнаты (причина 150-ходовых циклов в 18515/18516).
+                    w.add_passable(walked)
+                    for c in walked:
+                        w.trodden.add(c)
                 if reason == "collision" and steps < len(path):
                     self.temp_block[path[steps]] = w.turn + 2
                     self.targets.pop(str(mv.get("mouseId")), None)
@@ -205,12 +220,33 @@ class Strategy:
             else:
                 w.add_wall(bad)
 
+    def _usable_frontiers(self, allowed: set[Cell], active_traps: set[Cell]) -> list[Cell]:
+        """Только реальные клетки границы: не игнорируемые и имеющие хотя бы одного проходимого неизвестного соседа."""
+        w = self.world
+        known = w.passable | w.walls | w.blocked | active_traps
+        ignored = self._ignored_frontiers
+        turn = w.turn
+        out: list[Cell] = []
+        for f in self._frontier:
+            if f not in allowed or ignored.get(f, -1) >= turn:
+                continue
+            fx, fy = f
+            if (
+                (fx, fy - 1) not in known
+                or (fx, fy + 1) not in known
+                or (fx - 1, fy) not in known
+                or (fx + 1, fy) not in known
+            ):
+                out.append(f)
+        return out
+
     def _build_global_fields(
         self,
         exit_cell: Cell | None,
         allowed: set[Cell],
         trodden: set[Cell],
         trap_all: set[Cell],
+        active_traps: set[Cell],
         soft_danger: set[Cell],
         need_wounded: bool,
     ) -> tuple[
@@ -220,21 +256,18 @@ class Strategy:
         """Строим глобальные поля потенциалов по всей известной карте (1–2 быстрых прохода)."""
         w = self.world
         seeds: list[tuple[float, Cell]] = []
+        usable_fr = self._usable_frontiers(allowed, active_traps)
 
         if w.exit is not None:
             if w.exit in allowed:
                 seeds.append((0.0, w.exit))
-            # Оставляем frontier-семена с запасом +5, чтобы отряд из нового несвязанного спавна
-            # сразу пробивал дорогу через неизвестность прямо к подтверждённому выходу.
             ex, ey = w.exit
-            for f in self._frontier:
-                if f in allowed:
-                    seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey) + 5.0, f))
+            for f in usable_fr:
+                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey) + 5.0, f))
         elif exit_cell is not None:
             ex, ey = exit_cell
-            for f in self._frontier:
-                if f in allowed:
-                    seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey), f))
+            for f in usable_fr:
+                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey), f))
             # Когда дошли до окрестности оценки центра, прочёсываем непосещённые клетки,
             # чтобы наступить на точный телепорт и зафиксировать w.exit.
             for c in allowed:
@@ -246,9 +279,8 @@ class Strategy:
                         if r <= CENTER_SWEEP_RADIUS:
                             seeds.append((1.2 * r, c))
         else:
-            for f in self._frontier:
-                if f in allowed:
-                    seeds.append((0.0, f))
+            for f in usable_fr:
+                seeds.append((0.0, f))
 
         q_healthy = {m.pos for m in w.mice if m.hp > LOW_HP} or {m.pos for m in w.mice}
         q_wounded = {m.pos for m in w.mice if m.hp <= LOW_HP}
@@ -311,9 +343,25 @@ class Strategy:
         if w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
             allowed.add(w.exit)
 
+        # Проверяем, не зациклилась ли какая-то мышь в одной комнате (2–4-ходовый цикл или ≥16 ходов в ≤10×10).
+        for m in w.mice:
+            if self._record_and_check_stuck(m):
+                prev_t = self.targets.get(m.id)
+                centers_to_ignore = [m.pos]
+                if prev_t is not None:
+                    centers_to_ignore.append(prev_t[0])
+                until = w.turn + IGNORED_FRONTIER_TTL
+                for cx, cy in centers_to_ignore:
+                    for f in self._frontier:
+                        if abs(f[0] - cx) + abs(f[1] - cy) <= 6:
+                            self._ignored_frontiers[f] = until
+                self.targets.pop(m.id, None)
+                self._history[m.id] = [m.pos]
+                log.info("Анти-цикл: мышь %s в %s — временно игнорируем локальную границу", m.id[:8], m.pos)
+
         need_wounded = any(m.hp <= LOW_HP for m in w.mice)
         healthy_field, wounded_field = self._build_global_fields(
-            exit_cell, allowed, trodden, trap_all, soft_danger, need_wounded
+            exit_cell, allowed, trodden, trap_all, active_traps, soft_danger, need_wounded
         )
         pot_h, nxt_h, src_h = healthy_field
 
@@ -328,7 +376,7 @@ class Strategy:
             if w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
                 allowed.add(w.exit)
             healthy_field, wounded_field = self._build_global_fields(
-                exit_cell, allowed, trodden, trap_all, soft_danger, need_wounded
+                exit_cell, allowed, trodden, trap_all, active_traps, soft_danger, need_wounded
             )
             pot_h, nxt_h, src_h = healthy_field
 
@@ -415,9 +463,6 @@ class Strategy:
         w = self.world
         pot, nxt, src = field
         exit_cell = self._exit[0]
-        stuck = self._is_stuck(m)
-        if stuck:
-            self.targets.pop(m.id, None)
 
         turns_left = ROUND_TURNS - w.turn
         fresh = RISK_COST if m.hp <= LOW_HP else FRESH_COST
@@ -666,26 +711,27 @@ class Strategy:
                 else DIRS.get(m.facing, (0, -1))
             )
             while len(path) < m.speed:
-                cands = [
+                unknown_cands = [
                     nb
                     for nb in neighbors(cur)
                     if nb not in seen
+                    and nb not in w.passable
                     and nb not in w.walls
                     and nb not in w.blocked
                     and nb not in danger
                     and nb not in active_traps
                     and nb not in temp_blocked
                 ]
-                if not cands:
+                if not unknown_cands:
+                    # Не сворачиваем обратно в уже известную комнату: останавливаемся на новой
+                    # клетке, чтобы открыть обзор и пометить её проходимой!
                     break
-                unknown_cands = [nb for nb in cands if nb not in w.passable]
-                pool = unknown_cands if unknown_cands else cands
                 if exit_cell is not None:
-                    best_nb = min(pool, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
+                    best_nb = min(unknown_cands, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
                 else:
                     # Без оценки центра продолжаем движение прямо по курсу.
                     best_nb = max(
-                        pool,
+                        unknown_cands,
                         key=lambda c: (c[0] - cur[0]) * last_dir[0] + (c[1] - cur[1]) * last_dir[1],
                     )
                 last_dir = (best_nb[0] - cur[0], best_nb[1] - cur[1])
@@ -718,11 +764,18 @@ class Strategy:
             return None
         return {"id": m.id, "path": [list(c) for c in path]}
 
-    def _is_stuck(self, m: Mouse) -> bool:
+    def _record_and_check_stuck(self, m: Mouse) -> bool:
         h = self._history.setdefault(m.id, [])
         h.append(m.pos)
-        del h[:-STUCK_WINDOW]
-        return len(h) == STUCK_WINDOW and len(set(h)) <= 2
+        del h[:-ROOM_STUCK_WINDOW]
+        if len(h) >= STUCK_WINDOW and len(set(h[-STUCK_WINDOW:])) <= 4:
+            return True
+        if len(h) >= ROOM_STUCK_WINDOW:
+            xs = [p[0] for p in h]
+            ys = [p[1] for p in h]
+            if max(xs) - min(xs) <= 10 and max(ys) - min(ys) <= 10:
+                return True
+        return False
 
     def _kept_target(self, m: Mouse, dist: dict, turn: int, claimed: set[Cell]) -> Cell | None:
         """Прошлая цель разведки (используется до обнаружения центра карты)."""

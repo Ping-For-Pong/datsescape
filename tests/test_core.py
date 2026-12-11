@@ -449,3 +449,38 @@ def test_ball_escape_when_standing_in_corridor():
     }
     cmd = Strategy().decide(arena)[0]
     assert cmd["path"][-1] == [5, 6]
+
+
+def test_walked_intermediate_cells_marked_passable_no_phantom_frontier():
+    """Регрессия бага 18515/18516: промежуточные клетки пути не приходят в arena.cells,
+    но должны добавляться в world.passable, иначе в центре комнаты остаётся фантомная граница."""
+    # Комната 3x3 с «дырой» (5, 5), которую мышь прошла транзитом и отвернулась вверх.
+    cells = [[x, y] for x in range(4, 7) for y in range(4, 7) if (x, y) != (5, 5)]
+    walls = [[3, y] for y in range(3, 8)] + [[7, y] for y in range(3, 8)] + [[x, 3] for x in range(4, 7)]
+    arena1 = {
+        "roundId": "ph",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": walls,
+        "mice": [{"id": "m1", "position": [6, 4], "speed": 7, "hp": 100, "facing": "up", "pocket": {}}],
+    }
+    st = Strategy()
+    st.world.round_id = "ph"
+    st.world._circle = (5.0, -50.0, 80.0)
+    st.world._circle_turn = 10
+    cmd1 = st.decide(arena1)[0]
+    # Должна остановиться на (5, 5), а не разворачиваться обратно в комнату!
+    assert cmd1["path"][-1] == [5, 5]
+    # Даже если мышь прошла (5, 5) транзитом и на следующем ходу (5, 5) не пришла в cells — она passable!
+    st.last_paths["m1"] = [(5, 4), (5, 5), (4, 5)]
+    arena2 = {
+        "roundId": "ph",
+        "turnNo": 11,
+        "cells": [[4, 4], [4, 5]],
+        "walls": [],
+        "moves": [{"mouseId": "m1", "steps": 3, "requested": 3, "completed": True, "alive": True, "position": [4, 5]}],
+        "mice": [{"id": "m1", "position": [4, 5], "speed": 7, "hp": 100, "facing": "up", "pocket": {}}],
+    }
+    st.decide(arena2)
+    assert (5, 5) in st.world.passable
+    assert (5, 4) not in st.world.frontier()
