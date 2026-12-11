@@ -269,14 +269,15 @@ class Strategy:
                 on_way = [c for c in loot if dist[c] + exit_dist.get(c, 10**6) <= home + RETURN_DETOUR]
                 if on_way:
                     return self._go(m, tree, min(on_way, key=dist.__getitem__), claimed)
-            target = exit_cell if exit_cell in tree else exit_anchor
-            if target in tree and target != m.pos:
-                return self._go(m, tree, target, claimed)
-            # Выход дальше радиуса поиска (или мы у «якоря»): идём к самой близкой к центру
-            # достижимой клетке, в том числе через неизвестность. Раньше мышь с 5 монетами
-            # здесь проваливалась в сбор/разведку у края.
+            if exit_cell in tree and exit_cell != m.pos:
+                return self._go(m, tree, exit_cell, claimed)
+            # Выход дальше радиуса поиска: идём к самой близкой к центру достижимой клетке, в том
+            # числе через неизвестность. Не к «якорю» (ближайшей к центру известной клетке): он
+            # бывает тупиком, и мышь с 7 монетами 80 ходов качалась между якорем и дорогой дальше.
             if exit_cell is not None:
-                return self._toward(m, tree, exit_cell, claimed)
+                cmd = self._toward(m, tree, exit_cell, claimed)
+                if cmd:
+                    return cmd
 
         # Застряла (качается между 2 клетками): сбрасываем цель и пробиваемся к центру.
         if stuck and exit_cell is not None:
