@@ -38,10 +38,23 @@ class Strategy:
     def learn_from_moves(self, arena: dict) -> None:
         """Сервер сообщает, почему путь обрезан: запоминаем входы в спавн и стены."""
         w = self.world
+        ball_hits = {str(e.get("mouseId")) for e in arena.get("trapEvents") or []
+                     if isinstance(e, dict) and e.get("type") == "ball"}
         for mv in arena.get("moves") or []:
             reason = mv.get("reason")
+            if reason == "trap" and str(mv.get("mouseId")) in ball_hits:
+                continue  # это шар, а не люк
             path = self.last_paths.get(str(mv.get("mouseId")))
             steps = int(mv.get("steps", 0) or 0)
+            # Люк сервер сообщает только здесь (reason=trap), а не в trapEvents: мышь стоит на нём.
+            if reason == "trap" and mv.get("position") is not None:
+                w.mark_trap(tuple(mv["position"]), w.turn - 1)
+                continue
+            # Телепорт переносит мышь, его вход — последняя пройденная клетка пути.
+            if reason == "teleport":
+                if path and int(mv.get("requested", -1)) == len(path) and steps >= 1:
+                    w.mark_trap(path[min(steps, len(path)) - 1], w.turn - 1)
+                continue
             if not path or steps >= len(path) or reason not in ("spawn", "wall"):
                 continue
             if int(mv.get("requested", -1)) != len(path):

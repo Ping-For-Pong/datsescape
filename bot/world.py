@@ -130,8 +130,9 @@ class World:
 
         for ev in arena.get("trapEvents") or []:
             pos = ev.get("position") if isinstance(ev, dict) else None
-            if pos is not None:
-                self.traps[cell(pos)] = self.turn + HATCH_TELEPORT_COOLDOWN - 1
+            # Шар — подвижный, его клетку не запоминаем; люк/телепорт — стационарные.
+            if pos is not None and ev.get("type") in ("hatch", "teleport"):
+                self.mark_trap(cell(pos), self.turn - 1)
         self.balls = list(arena.get("traps") or [])
 
         for key in ("exit", "center", "exitPosition"):
@@ -147,6 +148,10 @@ class World:
     # --- запросы ---
     def is_free(self, c: Cell) -> bool:
         return c in self.passable and c not in self.walls and c not in self.blocked
+
+    def mark_trap(self, c: Cell, fired_turn: int) -> None:
+        """Ловушка сработала на ходу N: выключена до N+5, снова активна с N+6."""
+        self.traps[c] = fired_turn + HATCH_TELEPORT_COOLDOWN
 
     def trap_active(self, c: Cell) -> bool:
         return c in self.traps and self.traps[c] <= self.turn

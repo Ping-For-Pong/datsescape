@@ -200,3 +200,15 @@ def test_recall_error_is_learned():
     assert e.learn_recall_error(["recall needs fewer than 2 active mice, the squad has 2"], 10)
     assert e.recall_threshold == 2 and e.recall_rejected_turn == 10
     assert not e.learn_recall_error(["something else"], 11)
+
+
+def test_hatch_from_moves_is_avoided():
+    st = Strategy()
+    st.decide(ARENA)
+    nxt = {**ARENA, "turnNo": 126, "moves": [{"mouseId": "mouse-1", "steps": 2, "requested": 3,
+                                             "reason": "trap", "position": [12, 7], "alive": True}]}
+    st.decide(nxt)
+    assert (12, 7) in st.world.traps
+    later = {**nxt, "turnNo": 140, "moves": []}
+    st.decide(later)
+    assert st.world.trap_active((12, 7))  # люк снова активен — путь через него запрещён
