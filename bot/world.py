@@ -1,0 +1,178 @@
+"""Память о карте между ходами.
+
+Сервер отдаёт только *текущий* обзор отряда, поэтому всё увиденное копим сами
+и сбрасываем при смене roundId.
+
+ВНИМАНИЕ: точная схема JSON ещё не сверена с реальным сервером (issue «Сверить
+схему API»). Все обращения к полям — через get() с запасными вариантами.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+Cell = tuple[int, int]
+
+# TODO(issue: схема API): проверить, куда смотрит "up" — в сторону -Y или +Y.
+DIRS: dict[str, Cell] = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+VEC_TO_DIR = {v: k for k, v in DIRS.items()}
+
+HATCH_TELEPORT_COOLDOWN = 6  # ловушка снова активна на ходу N + 6
+
+
+def cell(v: Iterable[Any]) -> Cell:
+    it = list(v)
+    return int(it[0]), int(it[1])
+
+
+def neighbors(c: Cell) -> list[Cell]:
+    x, y = c
+    return [(x + dx, y + dy) for dx, dy in DIRS.values()]
+
+
+@dataclass
+class Mouse:
+    id: str
+    pos: Cell
+    facing: str
+    speed: int
+    hp: float
+    coins: int
+    cheese: int
+    equipment: dict[str, Any]
+    raw: dict[str, Any]
+
+    @classmethod
+    def parse(cls, d: dict[str, Any]) -> Mouse:
+        pocket = d.get("pocket") or {}
+        if isinstance(pocket, list):  # на случай формата [coins, cheese]
+            pocket = {"coins": pocket[0] if pocket else 0, "cheese": pocket[1] if len(pocket) > 1 else 0}
+        return cls(
+            id=str(d.get("id")),
+            pos=cell(d.get("position", (0, 0))),
+            facing=str(d.get("facing", "up")),
+            speed=int(d.get("speed", 5)),
+            hp=float(d.get("hp", 100)),
+            coins=int(pocket.get("coins", 0) or 0),
+            cheese=int(pocket.get("cheese", 0) or 0),
+            equipment=d.get("equipment") or {},
+            raw=d,
+        )
+
+    @property
+    def has_belt(self) -> bool:
+        eq = self.equipment
+        return bool(eq.get("belt")) if isinstance(eq, dict) else "belt" in eq
+
+    @property
+    def coin_capacity(self) -> int:
+        return 5 + (2 if self.has_belt else 0)
+
+    @property
+    def cheese_capacity(self) -> int:
+        return 2 + (2 if self.has_belt else 0)
+
+
+@dataclass
+class World:
+    round_id: str | None = None
+    turn: int = 0
+    passable: set[Cell] = field(default_factory=set)
+    walls: set[Cell] = field(default_factory=set)
+    coins: dict[Cell, int] = field(default_factory=dict)
+    cheese: dict[Cell, int] = field(default_factory=dict)
+    items: dict[Cell, str] = field(default_factory=dict)  # boots/belts/armors/caps/bags
+    traps: dict[Cell, int] = field(default_factory=dict)  # клетка -> ход, когда снова активна
+    balls: list[dict[str, Any]] = field(default_factory=list)
+    exit: Cell | None = None
+    mice: list[Mouse] = field(default_factory=list)
+    enemies: list[dict[str, Any]] = field(default_factory=list)
+    visited: set[Cell] = field(default_factory=set)
+
+    def update(self, arena: dict[str, Any]) -> None:
+        rid = str(arena.get("roundId"))
+        if rid != self.round_id:
+            self.__init__()  # новая карта — забываем старую
+            self.round_id = rid
+        self.turn = int(arena.get("turnNo", 0))
+
+        for c in arena.get("cells") or []:
+            self.passable.add(cell(c))
+        for c in arena.get("walls") or []:
+            w = cell(c)
+            self.walls.add(w)
+            self.passable.discard(w)
+
+        # Добычу видим только в текущем обзоре: удаляем исчезнувшее в видимых клетках.
+        visible = {cell(c) for c in arena.get("cells") or []}
+        for store in (self.coins, self.cheese, self.items):
+            for c in [c for c in store if c in visible]:
+                del store[c]
+        for c in arena.get("coins") or []:
+            self.coins[cell(c)] = int(c[2]) if len(c) > 2 else 1
+        for c in arena.get("cheese") or []:
+            self.cheese[cell(c)] = int(c[2]) if len(c) > 2 else 1
+        for kind in ("boots", "belts", "armors", "caps", "bags"):
+            for c in arena.get(kind) or []:
+                pos = c.get("position") if isinstance(c, dict) else c
+                self.items[cell(pos)] = kind
+
+        for ev in arena.get("trapEvents") or []:
+            pos = ev.get("position") if isinstance(ev, dict) else None
+            if pos is not None:
+                self.traps[cell(pos)] = self.turn + HATCH_TELEPORT_COOLDOWN - 1
+        self.balls = list(arena.get("traps") or [])
+
+        for key in ("exit", "center", "exitPosition"):
+            if arena.get(key):
+                self.exit = cell(arena[key])
+
+        self.mice = [Mouse.parse(m) for m in arena.get("mice") or []]
+        for m in self.mice:
+            self.passable.add(m.pos)
+            self.visited.add(m.pos)
+        self.enemies = list(arena.get("enemy") or [])
+
+    # --- запросы ---
+    def is_free(self, c: Cell) -> bool:
+        return c in self.passable and c not in self.walls
+
+    def trap_active(self, c: Cell) -> bool:
+        return c in self.traps and self.traps[c] <= self.turn
+
+    def frontier(self) -> set[Cell]:
+        """Известные проходимые клетки, у которых есть неизвестный сосед."""
+        known = self.passable | self.walls
+        return {c for c in self.passable if any(n not in known for n in neighbors(c))}
+
+    def ball_danger(self, horizon: int = 1) -> set[Cell]:
+        """Клетки, через которые может прокатиться шар в ближайшие `horizon` ходов.
+
+        TODO(Кирилл): точная модель — шар катится 4 клетки/ход от стены до стены;
+        сейчас грубо помечаем квадрат вокруг шара.
+        """
+        danger: set[Cell] = set()
+        for b in self.balls:
+            pos = b.get("position") if isinstance(b, dict) else b
+            if pos is None:
+                continue
+            bx, by = cell(pos)
+            r = 4 * horizon + 1
+            for dx in range(-r, r + 1):
+                danger.add((bx + dx, by))
+            for dy in range(-r, r + 1):
+                danger.add((bx, by + dy))
+        return danger
+
+    def guess_exit(self) -> Cell | None:
+        """Выход — в центре круглой карты. Пока сервер не сказал точнее, берём центр
+        ограничивающего прямоугольника всего увиденного."""
+        if self.exit:
+            return self.exit
+        known = self.passable | self.walls
+        if not known:
+            return None
+        xs = [c[0] for c in known]
+        ys = [c[1] for c in known]
+        return (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2

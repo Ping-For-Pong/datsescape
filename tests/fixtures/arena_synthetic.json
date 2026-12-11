@@ -1,0 +1,16 @@
+{
+  "_comment": "Синтетический пример по документации. Заменить реальным ответом сервера (issue: сверить схему API).",
+  "roundId": "7-3f9a1c",
+  "turnNo": 125,
+  "nextTurnIn": 0.6,
+  "mice": [
+    {"id": "mouse-1", "position": [10, 7], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 1}, "equipment": {}},
+    {"id": "mouse-2", "position": [10, 8], "facing": "up", "speed": 5, "hp": 40, "pocket": {"coins": 0, "cheese": 1}, "equipment": {}}
+  ],
+  "cells": [[9,7],[10,7],[11,7],[12,7],[13,7],[10,8],[11,8],[12,8],[10,6]],
+  "walls": [[9,8],[13,8],[10,5]],
+  "coins": [[13,7,2]],
+  "cheese": [],
+  "enemy": [],
+  "traps": []
+}

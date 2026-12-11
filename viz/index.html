@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>DatsEscape — просмотр реплея</title>
+<style>
+  body { margin: 0; font: 14px system-ui, sans-serif; background: #111; color: #ddd; display: flex; height: 100vh; }
+  #side { width: 280px; padding: 12px; box-sizing: border-box; overflow: auto; border-right: 1px solid #333; }
+  #wrap { flex: 1; position: relative; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+  input[type=range] { width: 100%; }
+  pre { white-space: pre-wrap; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="side">
+  <p><b>Реплей</b> — файл <code>records/&lt;roundId&gt;.jsonl</code></p>
+  <input type="file" id="file" accept=".jsonl">
+  <p>Ход: <span id="turn">–</span></p>
+  <input type="range" id="slider" min="0" max="0" value="0">
+  <p><button id="play">▶ / ⏸</button> <label><input type="checkbox" id="accum" checked> копить карту</label></p>
+  <pre id="info"></pre>
+</div>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<script>
+// Заготовка (issue «Визуализатор реплеев»). Цвета: стены серые, клетки тёмные,
+// наши мыши зелёные, враги красные, монеты жёлтые, сыр оранжевый, шары фиолетовые.
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let frames = [], timer = null;
+
+document.getElementById('file').onchange = async e => {
+  const text = await e.target.files[0].text();
+  frames = text.split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(r => r.kind === 'arena').map(r => r.data);
+  const s = document.getElementById('slider'); s.max = frames.length - 1; s.value = 0; draw(0);
+};
+document.getElementById('slider').oninput = e => draw(+e.target.value);
+document.getElementById('play').onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; return; }
+  timer = setInterval(() => { const s = document.getElementById('slider'); if (+s.value >= +s.max) return; s.value = +s.value + 1; draw(+s.value); }, 100);
+};
+
+function draw(i) {
+  const f = frames[i]; if (!f) return;
+  document.getElementById('turn').textContent = `${f.turnNo} (кадр ${i + 1}/${frames.length})`;
+  const accum = document.getElementById('accum').checked;
+  const cells = new Set(), walls = new Set();
+  for (let k = accum ? 0 : i; k <= i; k++) {
+    (frames[k].cells || []).forEach(c => cells.add(c[0] + ',' + c[1]));
+    (frames[k].walls || []).forEach(c => walls.add(c[0] + ',' + c[1]));
+  }
+  const pts = [...cells, ...walls].map(s => s.split(',').map(Number));
+  (f.mice || []).forEach(m => pts.push(m.position));
+  if (!pts.length) return;
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys), w = Math.max(...xs) - minX + 1, h = Math.max(...ys) - minY + 1;
+  cv.width = cv.clientWidth; cv.height = cv.clientHeight;
+  const sz = Math.max(1, Math.min(cv.width / w, cv.height / h));
+  const px = (x, y, col) => { ctx.fillStyle = col; ctx.fillRect((x - minX) * sz, (y - minY) * sz, Math.ceil(sz), Math.ceil(sz)); };
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  cells.forEach(s => { const [x, y] = s.split(',').map(Number); px(x, y, '#2a2a2a'); });
+  walls.forEach(s => { const [x, y] = s.split(',').map(Number); px(x, y, '#777'); });
+  (f.coins || []).forEach(c => px(c[0], c[1], '#ffd400'));
+  (f.cheese || []).forEach(c => px(c[0], c[1], '#ff9a00'));
+  (f.traps || []).forEach(t => { const p = t.position || t; px(p[0], p[1], '#c050ff'); });
+  (f.enemy || []).forEach(m => px(m.position[0], m.position[1], '#ff3b3b'));
+  (f.mice || []).forEach(m => px(m.position[0], m.position[1], '#3bff6a'));
+  document.getElementById('info').textContent = (f.mice || []).map(m => `${m.id.slice(0, 8)} hp=${m.hp} ${JSON.stringify(m.pocket || {})}`).join('\n');
+}
+</script>
+</body>
+</html>

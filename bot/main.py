@@ -1,0 +1,58 @@
+"""Главный цикл бота: arena -> decide -> move -> ждём следующий ход.
+
+Запуск:  python -m bot.main
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from .api import ApiError, GameApi
+from .config import Config
+from .strategy import Strategy
+
+log = logging.getLogger("bot")
+
+
+def run() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = Config.from_env()
+    api = GameApi(cfg.base_url, cfg.token, cfg.rps, cfg.record_dir)
+    strategy = Strategy()
+    last_turn: tuple[str, int] | None = None
+    log.info("Старт: %s (dry_run=%s)", cfg.base_url, cfg.dry_run)
+
+    while True:
+        try:
+            arena = api.arena()
+            key = (str(arena.get("roundId")), int(arena.get("turnNo", -1)))
+            if key == last_turn:
+                # Ход ещё не сменился — ждём остаток времени.
+                time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.2)) + 0.02))
+                continue
+
+            t0 = time.monotonic()
+            commands = strategy.decide(arena)
+            calc_ms = (time.monotonic() - t0) * 1000
+
+            if not cfg.dry_run and commands:
+                resp = api.move(key[0], key[1], commands)
+                if isinstance(resp, dict) and resp.get("errors"):
+                    log.warning("move errors: %s", resp["errors"])
+            last_turn = key
+            log.info("round=%s turn=%s mice=%d cmds=%d calc=%.0fms",
+                     key[0], key[1], len(strategy.world.mice), len(commands), calc_ms)
+            time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.5)) + 0.02))
+        except ApiError as e:
+            log.warning("%s", e)
+            time.sleep(1.0)
+        except KeyboardInterrupt:
+            log.info("Остановлено")
+            return
+        except Exception:  # бот не должен падать посреди раунда
+            log.exception("Ошибка в цикле")
+            time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    run()
