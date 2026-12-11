@@ -46,8 +46,10 @@ def run() -> None:
             commands = strategy.decide(arena)
             calc_ms = (time.monotonic() - t0) * 1000
 
-            if not cfg.dry_run and commands:
-                resp = api.move(key[0], key[1], commands)
+            if not cfg.dry_run and (commands or strategy.want_recall):
+                if strategy.want_recall:
+                    log.info("Отзыв отряда")
+                resp = api.move(key[0], key[1], commands, recall=strategy.want_recall)
                 if isinstance(resp, dict) and resp.get("errors"):
                     log.warning("move errors: %s", resp["errors"])
             last_turn = key

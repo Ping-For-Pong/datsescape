@@ -41,3 +41,38 @@ def center_cell(points: list[Cell]) -> Cell | None:
     if fit is None:
         return None
     return round(fit[0]), round(fit[1])
+
+
+def boundary_circle(points: set[Cell], min_points: int = 20) -> tuple[float, float, float] | None:
+    """Окружность карты по видимому краю.
+
+    Берём крайние известные клетки с каждой из 4 сторон (min x по каждому y и т.д.).
+    Со стороны, где мы у внешней стены, они лежат на дуге окружности карты; с других
+    сторон это рваная граница разведки. Выбираем подгонку с наименьшей невязкой.
+    """
+    sides: list[dict[int, int]] = [{}, {}, {}, {}]
+    for x, y in points:
+        if x < sides[0].get(y, 10**9):
+            sides[0][y] = x
+        if x > sides[1].get(y, -(10**9)):
+            sides[1][y] = x
+        if y < sides[2].get(x, 10**9):
+            sides[2][x] = y
+        if y > sides[3].get(x, -(10**9)):
+            sides[3][x] = y
+    best, best_res = None, 1e9
+    for i, side in enumerate(sides):
+        if len(side) < min_points:
+            continue
+        pts = [(float(v), float(k)) for k, v in side.items()] if i < 2 else [(float(k), float(v)) for k, v in side.items()]
+        fit = fit_circle(pts)
+        if fit is None:
+            continue
+        cx, cy, r = fit
+        res = sum(abs(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 - r) for x, y in pts) / len(pts)
+        # Внешняя стена выпукла наружу: центр должен лежать по другую сторону от края.
+        mean = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+        outward_ok = [cx > mean[0], cx < mean[0], cy > mean[1], cy < mean[1]][i]
+        if r >= 40 and outward_ok and res < best_res:
+            best, best_res = fit, res
+    return best if best is not None and best_res < 3.0 else None

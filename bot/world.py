@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .geometry import center_cell
+from .geometry import boundary_circle, center_cell
 
 Cell = tuple[int, int]
 
@@ -87,6 +87,8 @@ class World:
     items: dict[Cell, str] = field(default_factory=dict)  # boots/belts/armors/caps/bags
     traps: dict[Cell, int] = field(default_factory=dict)  # клетка -> ход, когда снова активна
     balls: list[dict[str, Any]] = field(default_factory=list)
+    _circle: tuple[float, float, float] | None = None
+    _circle_turn: int = -100
     blocked: set[Cell] = field(default_factory=set)  # входы в спавны (сервер обрезает путь с reason=spawn)
     exit: Cell | None = None
     mice: list[Mouse] = field(default_factory=list)
@@ -186,17 +188,17 @@ class World:
         return danger
 
     def guess_exit(self) -> Cell | None:
-        """Выход — в центре круглой карты. Пока сервер не сказал точнее, берём центр
-        ограничивающего прямоугольника всего увиденного."""
+        """Выход — в центре круглой карты; сервер его не показывает (в API нет поля).
+
+        1) по дуге внешней стены (пересчёт раз в 10 ходов);
+        2) по ≥3 точкам спавна (они на окружности);
+        иначе None — тогда мыши просто исследуют.
+        """
         if self.exit:
             return self.exit
-        # Спавны лежат на окружности карты: по 3+ спавнам центр находится точно.
-        center = center_cell(self.spawn_points)
-        if center is not None:
-            return center
-        known = self.passable | self.walls
-        if not known:
-            return None
-        xs = [c[0] for c in known]
-        ys = [c[1] for c in known]
-        return (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
+        if self.turn - self._circle_turn >= 10:
+            self._circle = boundary_circle(self.passable | self.walls)
+            self._circle_turn = self.turn
+        if self._circle is not None:
+            return round(self._circle[0]), round(self._circle[1])
+        return center_cell(self.spawn_points)

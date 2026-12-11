@@ -80,8 +80,10 @@ class GameApi:
         self._record("arena", data)
         return data
 
-    def move(self, round_id: str, turn_no: int, mice: list[dict]) -> dict:
-        body = {"roundId": round_id, "turnNo": turn_no, "mice": mice}
+    def move(self, round_id: str, turn_no: int, mice: list[dict], recall: bool = False) -> dict:
+        body: dict = {"roundId": round_id, "turnNo": turn_no, "mice": mice}
+        if recall:
+            body["recall"] = True
         self._record("move", body)
         return self._request("POST", "/api/move", body)
 

@@ -122,7 +122,7 @@ def test_recall_stragglers_when_waiting_is_expensive(monkeypatch):
     squad = [(f"m{i}", 39, 0) for i in range(4)]
     st.decide(_corridor_arena(1, squad))
     cmds = st.decide(_corridor_arena(2, [("m0", 39, 0)]))  # одна пустая мышь далеко от выхода
-    assert cmds == [{"id": "m0", "recall": True}]
+    assert cmds == [] and st.want_recall
 
 
 def test_spawn_points_recorded_per_expedition(monkeypatch):
@@ -150,7 +150,7 @@ def test_spawn_entrance_is_learned():
     st = Strategy()
     st.decide(ARENA)
     path = st.last_paths["mouse-1"]
-    nxt = {**ARENA, "turnNo": 126, "moves": [{"mouseId": "mouse-1", "steps": 1, "reason": "spawn"}]}
+    nxt = {**ARENA, "turnNo": 126, "moves": [{"mouseId": "mouse-1", "steps": 1, "requested": len(path), "reason": "spawn"}]}
     st.decide(nxt)
     assert path[1] in st.world.blocked
 
@@ -162,3 +162,11 @@ def test_ball_danger_follows_facing_and_bounces():
     d = w.ball_danger()
     assert (9, 0) in d and (6, 0) in d  # докатился до стены и отскочил назад
     assert (3, 0) not in d
+
+
+def test_mouse_with_unknown_behind_still_moves():
+    # Мышь видит только клетки перед собой; сзади неизвестность. Раньше она «застревала».
+    arena = {"roundId": "u", "turnNo": 1, "cells": [[5, 5]], "walls": [[4, 5], [6, 5], [5, 6]],
+             "mice": [{"id": "a", "position": [5, 5], "speed": 5, "hp": 100, "pocket": {}}]}
+    cmds = Strategy().decide(arena)
+    assert cmds and cmds[0]["path"][0] == [5, 4]

@@ -18,6 +18,8 @@ HEAL_BELOW = 50
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 RETURN_DETOUR = 4  # на сколько шагов можно отклониться за добычей по дороге к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
+SEARCH_RADIUS = 60  # глубина поиска пути от мыши (по известным и неизвестным клеткам)
+INWARD_K = float(os.environ.get("DATS_INWARD_K", "1.0"))  # тяга разведки к центру карты
 
 
 def manhattan(a: Cell, b: Cell) -> int:
@@ -31,6 +33,7 @@ class Strategy:
         self.expedition = Expedition()
         self.mode = "normal"
         self.last_paths: dict[str, list[Cell]] = {}
+        self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
 
     def learn_from_moves(self, arena: dict) -> None:
         """Сервер сообщает, почему путь обрезан: запоминаем входы в спавн и стены."""
@@ -41,6 +44,8 @@ class Strategy:
             steps = int(mv.get("steps", 0) or 0)
             if not path or steps >= len(path) or reason not in ("spawn", "wall"):
                 continue
+            if int(mv.get("requested", -1)) != len(path):
+                continue  # ответ не про наш последний маршрут (move не дошёл) — не учимся
             bad = path[steps]
             if reason == "spawn":
                 w.blocked.add(bad)
@@ -73,8 +78,9 @@ class Strategy:
 
         self.expedition.update(w, eta, ROUND_TURNS)
         runner = self.ring.pick(w) if self.mode == "ring" else None
-        if self.expedition.recall_now and runner is None:
-            return [{"id": m.id, "recall": True} for m in w.mice]
+        self.want_recall = bool(self.expedition.recall_now and runner is None)
+        if self.want_recall:
+            return []
 
         for m in w.mice:
             cmd = None
@@ -95,9 +101,13 @@ class Strategy:
             return {"id": m.id, "heal": 1}
 
         def passable(c: Cell) -> bool:
-            return w.is_free(c) and c not in danger and not w.trap_active(c)
+            # Неизвестные клетки тоже можно включать в путь: сервер обрежет его у стены, а мы
+            # запомним стену. Без этого мышь, у которой сзади неизвестность, считает себя запертой.
+            if c in w.walls or c in w.blocked or c in danger or w.trap_active(c):
+                return False
+            return True
 
-        tree, dist = bfs_dist(m.pos, passable)
+        tree, dist = bfs_dist(m.pos, passable, max_dist=SEARCH_RADIUS)
         turns_left = ROUND_TURNS - w.turn
         exit_cell, exit_anchor, exit_dist = self._exit
 
@@ -107,7 +117,7 @@ class Strategy:
         if m.cheese < m.cheese_capacity:
             loot += w.cheese.keys()
         loot += w.items.keys()
-        loot = [c for c in loot if c in dist and c not in claimed]
+        loot = [c for c in loot if dist.get(c, 0) > 0 and c not in claimed]
 
         # 1. Возврат: фаза возврата похода, полный карман или конец раунда.
         going_home = (
@@ -130,10 +140,17 @@ class Strategy:
         if loot:
             return self._go(m, tree, min(loot, key=dist.__getitem__), claimed)
 
-        # 3. Исследование: ближайшая граница известной карты.
-        frontier = [c for c in w.frontier() if c in dist and c not in claimed]
+        # 3. Исследование: граница известной карты, с уклоном к центру (там выход и, судя по
+        #    тестам, добыча). Своя клетка не цель: путь к ней пустой и мышь стоит.
+        frontier = [c for c in w.frontier() if dist.get(c, 0) > 0 and c not in claimed]
         if frontier:
-            return self._go(m, tree, min(frontier, key=dist.__getitem__), claimed, claim_radius=3)
+            center = exit_cell
+            if center is None:
+                key = dist.__getitem__
+            else:
+                def key(c: Cell) -> float:
+                    return dist[c] + INWARD_K * ((c[0] - center[0]) ** 2 + (c[1] - center[1]) ** 2) ** 0.5
+            return self._go(m, tree, min(frontier, key=key), claimed, claim_radius=3)
         return None
 
     # --- помощники ---
