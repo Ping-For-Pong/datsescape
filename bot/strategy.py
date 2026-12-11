@@ -26,6 +26,7 @@ EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 RETURN_DETOUR = 4  # на сколько шагов можно отклониться за добычей по дороге к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
 SEARCH_RADIUS = 60  # глубина поиска пути от мыши (по известным и неизвестным клеткам)
+SPAWN_CLEAR_RADIUS = 30
 TARGET_KEEP_TURNS = 40  # сколько ходов держать цель разведки
 INWARD_K = float(os.environ.get("DATS_INWARD_K", "1.0"))  # тяга разведки к центру карты
 
@@ -78,6 +79,18 @@ class Strategy:
         self.last_paths = {}
         return n
 
+    def _free_own_spawn(self, spawn: Cell) -> None:
+        """Отряд появился в спавне. Клетки этого спавна могли быть помечены как «вход в спавн»
+        (когда наши мыши пытались зайти в него снаружи) — тогда мыши заперты внутри и гибнут
+        от урона спавна (на тесте погиб весь отряд). Снимаем пометки вокруг спавна."""
+        w = self.world
+        near = {c for c in w.blocked if abs(c[0] - spawn[0]) + abs(c[1] - spawn[1]) <= SPAWN_CLEAR_RADIUS}
+        if near:
+            w.blocked -= near
+            log.info("Новый отряд в спавне %s: сняты пометки входа в спавн (%d клеток)", spawn, len(near))
+        self.temp_block.clear()
+        self.targets.clear()
+
     def _log_departures(self, arena: dict) -> None:
         """Пишем в лог, какие мыши ушли с карты: эвакуация (сдала монеты) или гибель."""
         w = self.world
@@ -93,7 +106,7 @@ class Strategy:
             mv = moves.get(mid, {})
             if mv.get("reason") == "recalled" or mv.get("action") == "recall":
                 log.info("Отозвана: мышь %s, монет %d", mid[:8], m.coins)
-            elif mv.get("alive") is False or mv.get("reason") == "dead":
+            elif mv.get("alive") is False or mv.get("reason") == "dead" or (not mv and m.hp <= 10):
                 self.stats["dead"] += 1
                 self.stats["coins_lost"] += m.coins
                 log.info("Гибель: мышь %s в %s, потеряно монет %d", mid[:8], mv.get("position", m.pos), m.coins)
@@ -172,7 +185,10 @@ class Strategy:
         self._exit = (exit_cell, exit_anchor, exit_dist)
         eta = {m.id: self._exit_steps(m.pos) / max(1, m.speed) for m in w.mice}
 
+        exp_before = self.expedition.number
         self.expedition.update(w, eta, ROUND_TURNS)
+        if self.expedition.number != exp_before and w.spawn_points:
+            self._free_own_spawn(w.spawn_points[-1])
         runner = self.ring.pick(w) if self.mode == "ring" else None
         # Команды мышам считаем всегда: если сервер откажет в отзыве, main.py переотправит их без него.
         self.want_recall = bool(self.expedition.recall_now and runner is None)

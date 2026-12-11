@@ -109,7 +109,9 @@ class World:
         self.turn = int(arena.get("turnNo", 0))
 
         for c in arena.get("cells") or []:
-            self.passable.add(cell(c))
+            v = cell(c)
+            self.passable.add(v)
+            self.walls.discard(v)  # сервер видит клетку проходимой — выученная «стена» была ошибкой
         for c in arena.get("walls") or []:
             w = cell(c)
             self.walls.add(w)
@@ -144,6 +146,7 @@ class World:
         for m in self.mice:
             self.passable.add(m.pos)
             self.visited.add(m.pos)
+            self.walls.discard(m.pos)  # где стоит мышь — там не стена
         self.enemies = list(arena.get("enemy") or [])
         # Следы врагов (последние 4 клетки) и позиции мышей: по ним только что прошли без люка.
         for e in self.enemies:
