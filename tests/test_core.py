@@ -979,3 +979,60 @@ def test_combat_death_without_moves_entry_is_not_counted_as_evacuation():
     st.decide(a2)
     assert st.stats["evacuated"] == 0 and st.stats["dead"] == 1 and st.stats["coins_lost"] == 1
     assert st.world.exit is None
+
+
+def test_infer_geometry_fills_1px_wall_gap_and_2nd_corridor_lane_in_interior():
+    """Внутри лабиринта (r < R-25):
+    - 1-пиксельная щель между стенами (# ? #) сразу становится стеной и перестаёт быть границей;
+    - вторая полоса коридора за проходом напротив стены (# . ?) сразу становится проходом (но не trodden)."""
+    w = World()
+    w.update({
+        "roundId": "geom1", "turnNo": 10, "size": [823, 823],
+        "walls": [[201, 361], [203, 361], [200, 361]],
+        "cells": [[200, 360], [201, 360], [202, 360], [203, 360]],
+        "mice": [],
+    })
+    # Щель (202, 361) между (201, 361) и (203, 361) дорисовывается как стена!
+    assert (202, 361) in w.walls
+    # Вторая полоса коридора (y=359) напротив стен y=361 через проход y=360 дорисовывается как проход!
+    assert (200, 359) in w.passable and (202, 359) in w.passable
+    assert (200, 359) not in w.trodden  # дорисованный проход не считается проверенным от люков
+    # Клетка (202, 360) больше НЕ граничит с неизвестностью снизу (202, 361) и сверху (202, 359)!
+    assert (202, 360) not in w.frontier()
+
+
+def test_infer_geometry_does_not_fill_on_outer_rim():
+    """На внешнем круговом крае (r >= R-25) бывают 1-клеточные ступеньки и входы в спавн — не трогаем их."""
+    w = World()
+    w.update({
+        "roundId": "geom_rim", "turnNo": 1, "size": [823, 823],
+        "walls": [[20, 410], [20, 412]],
+        "cells": [[21, 411]],
+        "mice": [],
+    })
+    assert (20, 411) not in w.walls
+
+
+def test_infer_geometry_global_enclosed_wall_and_passable():
+    """Даже без size: клетка в окружении 4 стен -> стена, в окружении 4 проходов -> проход."""
+    w = World()
+    w.update({
+        "roundId": "geom_glob", "turnNo": 1,
+        "walls": [[10, 9], [10, 11], [9, 10], [11, 10]],
+        "cells": [[20, 19], [20, 21], [19, 20], [21, 20]],
+        "mice": [],
+    })
+    assert (10, 10) in w.walls
+    assert (20, 20) in w.passable
+
+
+def test_infer_geometry_server_overrides_inferred_cell():
+    """Если сервер всё-таки прислал реальное значение клетки, оно всегда перезаписывает дорисованное."""
+    w = World()
+    w.update({
+        "roundId": "geom_ov", "turnNo": 1, "size": [823, 823],
+        "walls": [[201, 361], [203, 361]], "cells": [[202, 360]], "mice": [],
+    })
+    assert (202, 361) in w.walls
+    w.update({"roundId": "geom_ov", "turnNo": 2, "size": [823, 823], "cells": [[202, 361]], "walls": [], "mice": []})
+    assert (202, 361) in w.passable and (202, 361) not in w.walls

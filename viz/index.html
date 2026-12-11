@@ -87,15 +87,85 @@ let cur = 0, timer = null, dragging = null, baseFrame = -1, userMoved = false;
 
 function newRound(id) {
   return { id, offset: 0, frames: [], firstCell: new Int32Array(N * N).fill(-1), firstWall: new Int32Array(N * N).fill(-1),
-           trails: {}, deaths: [], evacs: [], hatches: [], stats: [], prev: {}, center: null, tail: '' };
+           trails: {}, deaths: [], evacs: [], hatches: [], stats: [], prev: {}, center: null, mapSize: null, tail: '' };
 }
 const inGrid = (x, y) => x >= 0 && y >= 0 && x < N && y < N;
+
+function inferGeometry(i, changed) {
+  if (!changed.length) return;
+  const fc = R.firstCell, fw = R.firstWall;
+  let cx = 0, cy = 0, r2Lim = -1;
+  if (R.mapSize && Math.min(R.mapSize[0], R.mapSize[1]) >= 100) {
+    cx = R.mapSize[0] >> 1; cy = R.mapSize[1] >> 1;
+    const rl = Math.min(R.mapSize[0], R.mapSize[1]) / 2 - 25;
+    if (rl > 0) r2Lim = rl * rl;
+  }
+  const isW = (x, y) => inGrid(x, y) && fw[y * N + x] >= 0;
+  const isP = (x, y) => inGrid(x, y) && fc[y * N + x] >= 0;
+  const q = [], inQ = new Set();
+  const enq = (px, py) => {
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const x1 = px + dx, y1 = py + dy;
+      if (inGrid(x1, y1)) {
+        const k1 = y1 * N + x1;
+        if (fc[k1] < 0 && fw[k1] < 0 && !inQ.has(k1)) { inQ.add(k1); q.push(k1); }
+      }
+      if (r2Lim > 0) {
+        const x2 = px + 2 * dx, y2 = py + 2 * dy;
+        if (inGrid(x2, y2)) {
+          const k2 = y2 * N + x2;
+          if (fc[k2] < 0 && fw[k2] < 0 && !inQ.has(k2)) { inQ.add(k2); q.push(k2); }
+        }
+      }
+    }
+  };
+  for (const k of changed) enq(k % N, (k / N) | 0);
+  for (let head = 0; head < q.length; head++) {
+    const k = q[head]; inQ.delete(k);
+    if (fc[k] >= 0 || fw[k] >= 0) continue;
+    const x = k % N, y = (k / N) | 0;
+    const lW = isW(x - 1, y), rW = isW(x + 1, y), uW = isW(x, y - 1), dW = isW(x, y + 1);
+    const wn = (lW ? 1 : 0) + (rW ? 1 : 0) + (uW ? 1 : 0) + (dW ? 1 : 0);
+    if (wn === 4) { fw[k] = i; enq(x, y); continue; }
+    const lP = isP(x - 1, y), rP = isP(x + 1, y), uP = isP(x, y - 1), dP = isP(x, y + 1);
+    if (lP && rP && uP && dP) { fc[k] = i; enq(x, y); continue; }
+    if (r2Lim > 0 && (x - cx) * (x - cx) + (y - cy) * (y - cy) < r2Lim) {
+      if ((lW && rW) || (uW && dW) || wn >= 3) { fw[k] = i; enq(x, y); continue; }
+      if ((lP && isW(x - 2, y)) || (rP && isW(x + 2, y)) || (uP && isW(x, y - 2)) || (dP && isW(x, y + 2))) {
+        fc[k] = i; enq(x, y);
+      }
+    }
+  }
+}
 
 // ---------- приём данных ----------
 function ingest(f) {
   const i = R.frames.length; R.frames.push(f);
-  for (const c of f.cells || []) if (inGrid(c[0], c[1]) && R.firstCell[c[1] * N + c[0]] < 0) R.firstCell[c[1] * N + c[0]] = i;
-  for (const c of f.walls || []) if (inGrid(c[0], c[1]) && R.firstWall[c[1] * N + c[0]] < 0) R.firstWall[c[1] * N + c[0]] = i;
+  if (f.size && f.size.length >= 2) {
+    R.mapSize = f.size;
+    R.center = [f.size[0] >> 1, f.size[1] >> 1, R.center ? R.center[2] : null];
+  }
+  const changed = [];
+  const markCell = (x, y) => {
+    if (!inGrid(x, y)) return;
+    const k = y * N + x;
+    if (R.firstWall[k] >= 0) { R.firstWall[k] = -1; R.firstCell[k] = i; changed.push(k); }
+    else if (R.firstCell[k] < 0) { R.firstCell[k] = i; changed.push(k); }
+  };
+  const markWall = (x, y) => {
+    if (!inGrid(x, y)) return;
+    const k = y * N + x;
+    if (R.firstCell[k] >= 0) { R.firstCell[k] = -1; R.firstWall[k] = i; changed.push(k); }
+    else if (R.firstWall[k] < 0) { R.firstWall[k] = i; changed.push(k); }
+  };
+  for (const c of f.cells || []) markCell(c[0], c[1]);
+  for (const c of f.walls || []) markWall(c[0], c[1]);
+  for (const m of f.mice || []) markCell(m.position[0], m.position[1]);
+  for (const e of f.enemy || []) {
+    if (e.position) markCell(e.position[0], e.position[1]);
+    for (const c of e.walked || []) markCell(c[0], c[1]);
+  }
+  inferGeometry(i, changed);
   const mice = {}; for (const m of f.mice || []) mice[m.id] = m;
   const moves = {}; for (const m of f.moves || []) moves[m.mouseId] = m;
   const ballHit = new Set((f.trapEvents || []).filter(e => e.type === 'ball').map(e => e.mouseId));
@@ -106,7 +176,7 @@ function ingest(f) {
     if (mice[id]) continue;
     const mv = moves[id] || {}; const coins = (m.pocket || {}).coins || 0;
     if (mv.reason === 'recalled') { st.causes['отзыв'] = (st.causes['отзыв'] || 0) + 1; R.deaths.push({ i, p: m.position, cause: 'отзыв', coins, id }); }
-    else if (mv.alive === false || mv.reason === 'dead' || (!f.moves?.some(x => x.mouseId === id) && m.hp <= 10)) {
+    else if (mv.alive === false || mv.reason === 'dead' || !moves[id]) {
       const cause = ballHit.has(id) ? 'шар' : ({ trap: 'люк', spawn: 'спавн', collision: 'спавн' }[mv.reason] || 'враг/др.');
       st.dead++; st.lost += coins; st.causes[cause] = (st.causes[cause] || 0) + 1;
       R.deaths.push({ i, p: mv.position || m.position, cause, coins, id });
@@ -140,7 +210,13 @@ async function poll() {
 }
 async function refreshCenter() {
   if (!R) return; const id = R.id;
-  try { const c = await (await fetch(`/api/center?round=${encodeURIComponent(id)}`)).json(); if (R && R.id === id) { R.center = c; render(); } } catch (e) {}
+  try {
+    const c = await (await fetch(`/api/center?round=${encodeURIComponent(id)}`)).json();
+    if (R && R.id === id) {
+      R.center = R.mapSize ? [R.mapSize[0] >> 1, R.mapSize[1] >> 1, c ? c[2] : null] : c;
+      render();
+    }
+  } catch (e) {}
 }
 async function loadRounds(select) {
   const list = await (await fetch('/api/rounds')).json();
