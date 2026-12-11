@@ -549,3 +549,51 @@ def test_aggressive_two_mouse_focus_kill_on_zero_coin_enemy():
     }
     cmds = Strategy().decide(arena)
     assert len(cmds) == 2 and all(c.get("target") == "e1" for c in cmds)
+
+
+def test_coordinated_pairs_split_when_lead_mouse_wounded():
+    """Даже если первая мышь в паре 0 ранена (<=50 HP), её выбранная ветка всё равно
+    учитывается в дисконтировании Бургарда, и вторая пара уходит в противоположную ветку."""
+    cells = [[x, 0] for x in range(-20, 21)]
+    walls = [[x, -1] for x in range(-20, 21)] + [[x, 1] for x in range(-20, 21)]
+    arena = {
+        "roundId": "split_w",
+        "turnNo": 5,
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "m0", "position": [-2, 0], "speed": 5, "hp": 40, "facing": "up", "pocket": {}},
+            {"id": "m1", "position": [-1, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
+            {"id": "m2", "position": [0, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
+            {"id": "m3", "position": [1, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
+        ],
+    }
+    st = Strategy()
+    st.world.round_id = "split_w"
+    st.world._circle = (0.0, 200.0, 220.0)
+    st.world._circle_turn = 5
+    cmds = {c["id"]: c for c in st.decide(arena)}
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (i - 2) for i in range(4)]
+    assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
+
+
+def test_dead_cavity_not_permanently_cached_across_temp_blocked():
+    """Полость, временно отрезанная пометкой входа в спавн (w.blocked), не должна
+    пожизненно кэшироваться в _dead_cavities после снятия блокировки."""
+    # Узкий коридор y=5, за (10, 5) неизвестная клетка (11, 5), окружённая стенами сверху/снизу
+    # и временным w.blocked справа в (12, 5).
+    cells = [[x, 5] for x in range(0, 11)]
+    walls = [[x, 4] for x in range(0, 13)] + [[x, 6] for x in range(0, 13)]
+    arena = {
+        "roundId": "temp_cav",
+        "turnNo": 5,
+        "cells": cells,
+        "walls": walls,
+        "mice": [{"id": "m1", "position": [5, 5], "speed": 5, "hp": 100, "facing": "right", "pocket": {}}],
+    }
+    st = Strategy()
+    st.world.round_id = "temp_cav"
+    st.world.blocked.add((12, 5))
+    st.decide(arena)
+    # Пока (12, 5) заблокирована, (11, 5) не должна навсегда попасть в _dead_cavities!
+    assert (11, 5) not in st._dead_cavities

@@ -38,8 +38,8 @@ STUCK_WINDOW = 10  # окно для детекта циклов (2–4 ходо
 ROOM_STUCK_WINDOW = 16  # если 16 ходов сидим в одной комнате ≤10×10 — блокируем битую границу
 IGNORED_FRONTIER_TTL = 30
 CAVITY_MIN_UNKNOWN = 25  # неизвестная полость <25 клеток внутри стен не может вести к центру (отсекаем!)
-SPREAD_RADIUS = 30  # радиус дисконтирования полезности Бургарда (разводим пары мышей по разным веткам!)
-SPREAD_PENALTY = 90.0  # штраф за выбор той же ветки границы другой парой мышей
+SPREAD_RADIUS = 45  # радиус линейного дисконтирования Бургарда (разводим пары мышей по разным веткам!)
+SPREAD_PENALTY = 120.0  # максимальный штраф в центре занятой ветки (плавно спадает до 0 на SPREAD_RADIUS)
 MAX_BALL_WAIT = 2  # макс. ходов ждать у короткого шара, потом идти в обход
 UNKNOWN_EXIT_ETA = 40.0  # оценка пути до выхода, если центр ещё не найден
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
@@ -242,7 +242,9 @@ class Strategy:
         в self._dead_cavities навсегда на весь раунд.
         """
         w = self.world
-        known = w.passable | w.walls | w.blocked | active_traps
+        static_known = w.passable | w.walls
+        temp_barriers = (w.blocked | active_traps) - static_known
+        known = static_known | temp_barriers
         ignored = self._ignored_frontiers
         dead = self._dead_cavities
         turn = w.turn
@@ -255,10 +257,14 @@ class Strategy:
                 return True
             q = deque([u])
             seen = {u}
+            touched_temp = False
             while q and len(seen) < CAVITY_MIN_UNKNOWN:
                 cx, cy = q.popleft()
                 for nb in ((cx, cy - 1), (cx, cy + 1), (cx - 1, cy), (cx + 1, cy)):
-                    if nb not in known and nb not in seen:
+                    if nb in temp_barriers:
+                        touched_temp = True
+                        continue
+                    if nb not in static_known and nb not in seen:
                         if nb in open_unk:
                             open_unk.update(seen)
                             return True
@@ -269,7 +275,9 @@ class Strategy:
             if len(seen) >= CAVITY_MIN_UNKNOWN:
                 open_unk.update(seen)
                 return True
-            dead.update(seen)
+            if not touched_temp:
+                # Кэшируем навсегда только полости, замкнутые постоянными стенами/пройденными клетками.
+                dead.update(seen)
             return False
 
         raw_usable: list[Cell] = []
@@ -307,10 +315,13 @@ class Strategy:
         def spread_pen(f: Cell) -> float:
             if not pen:
                 return 0.0
+            total = 0.0
+            fx, fy = f
             for px, py in pen:
-                if abs(f[0] - px) + abs(f[1] - py) <= SPREAD_RADIUS:
-                    return SPREAD_PENALTY
-            return 0.0
+                d = abs(fx - px) + abs(fy - py)
+                if d < SPREAD_RADIUS:
+                    total += SPREAD_PENALTY * (1.0 - d / SPREAD_RADIUS)
+            return total
 
         if w.exit is not None:
             if w.exit in allowed:
@@ -411,28 +422,38 @@ class Strategy:
         stable = sorted(w.mice, key=lambda m: m.id)
         groups = [stable[i : i + 2] for i in range(0, len(stable), 2)]
         taken_seeds: list[Cell] = []
+        taken_set: set[Cell] = set()
+
+        def record_group_seeds(grp_mice: list[Mouse]) -> None:
+            for gm in grp_mice:
+                s = out[gm.id][2].get(gm.pos)
+                if s is not None and s not in taken_set:
+                    taken_set.add(s)
+                    taken_seeds.append(s)
 
         for g_idx, grp in enumerate(groups):
             if g_idx == 0:
-                pot_h, nxt_h, src_h = base_healthy
                 for m in grp:
                     out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
-                s0 = src_h.get(grp[0].pos)
-                if s0 is not None:
-                    taken_seeds.append(s0)
+                record_group_seeds(grp)
                 continue
 
             seeds = self._make_seeds(exit_cell, allowed, usable_fr, penalized_centers=taken_seeds)
-            q_grp = {m.pos for m in grp}
-            grp_h = multi_source_dijkstra(
-                seeds,
-                allowed,
-                trodden,
-                trap_all,
-                fresh_cost=FRESH_COST,
-                trap_cost=TRAP_COOLDOWN_COST,
-                query_cells=q_grp,
-                soft_danger=soft_danger,
+            q_grp_h = {m.pos for m in grp if m.hp > LOW_HP}
+            q_grp_w = {m.pos for m in grp if m.hp <= LOW_HP}
+            grp_h = (
+                multi_source_dijkstra(
+                    seeds,
+                    allowed,
+                    trodden,
+                    trap_all,
+                    fresh_cost=FRESH_COST,
+                    trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells=q_grp_h,
+                    soft_danger=soft_danger,
+                )
+                if q_grp_h
+                else base_healthy
             )
             grp_w = (
                 multi_source_dijkstra(
@@ -442,10 +463,10 @@ class Strategy:
                     trap_all,
                     fresh_cost=RISK_COST,
                     trap_cost=TRAP_COOLDOWN_COST,
-                    query_cells={m.pos for m in grp if m.hp <= LOW_HP},
+                    query_cells=q_grp_w,
                     soft_danger=soft_danger,
                 )
-                if any(m.hp <= LOW_HP for m in grp)
+                if q_grp_w
                 else None
             )
             for m in grp:
@@ -454,10 +475,36 @@ class Strategy:
                     out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
                 else:
                     out[m.id] = grp_w if (m.hp <= LOW_HP and grp_w is not None) else grp_h
-            sg = grp_h[2].get(grp[0].pos)
-            if sg is not None:
-                taken_seeds.append(sg)
+            record_group_seeds(grp)
         return out
+
+    def _reachable_allowed(self, allowed: set[Cell]) -> set[Cell]:
+        """Оставляем только связную компоненту карты, достижимую текущим отрядом.
+
+        Отсекает оторванные островки прошлых походов (экономит 3–4× времени на поздних ходах).
+        """
+        w = self.world
+        if not w.mice or not allowed:
+            return allowed
+        starts: list[Cell] = []
+        for m in w.mice:
+            if m.pos in allowed:
+                starts.append(m.pos)
+            else:
+                for nb in neighbors(m.pos):
+                    if nb in allowed:
+                        starts.append(nb)
+        if not starts:
+            return allowed
+        seen: set[Cell] = set(starts)
+        q = deque(starts)
+        while q:
+            x, y = q.popleft()
+            for nb in ((x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y)):
+                if nb in allowed and nb not in seen:
+                    seen.add(nb)
+                    q.append(nb)
+        return seen
 
     def decide(self, arena: dict) -> list[dict]:
         w = self.world
@@ -491,6 +538,7 @@ class Strategy:
         allowed = w.passable - w.walls - w.blocked - active_traps
         if w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
             allowed.add(w.exit)
+        allowed = self._reachable_allowed(allowed)
 
         # Проверяем, не зациклилась ли какая-то мышь в одной комнате (2–4-ходовый цикл или ≥16 ходов в ≤10×10).
         for m in w.mice:
@@ -515,7 +563,10 @@ class Strategy:
         pot_h, nxt_h, src_h = healthy_field
 
         self._exit = (exit_cell, w.exit, pot_h)
-        eta = {m.id: self._exit_steps(m.pos, pot_h, src_h) / max(1, m.speed) for m in w.mice}
+        eta = {}
+        for m in w.mice:
+            mf = wounded_field if (m.hp <= LOW_HP and wounded_field is not None) else healthy_field
+            eta[m.id] = self._exit_steps(m.pos, mf[0], mf[2]) / max(1, m.speed)
 
         exp_before = self.expedition.number
         self.expedition.update(w, eta, ROUND_TURNS)
@@ -524,6 +575,7 @@ class Strategy:
             allowed = w.passable - w.walls - w.blocked - active_traps
             if w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
                 allowed.add(w.exit)
+            allowed = self._reachable_allowed(allowed)
             usable_fr, healthy_field, wounded_field = self._build_global_fields(
                 exit_cell, allowed, trodden, trap_all, active_traps, soft_danger, need_wounded
             )
@@ -920,6 +972,7 @@ class Strategy:
                     and nb not in danger
                     and nb not in active_traps
                     and nb not in temp_blocked
+                    and nb not in self._dead_cavities
                 ]
                 if not unknown_cands:
                     # Не сворачиваем обратно в уже известную комнату: останавливаемся на новой
