@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .geometry import boundary_circle, center_cell
+from .geometry import boundary_circle, center_cell, fit_circle
 
 Cell = tuple[int, int]
 
@@ -73,6 +73,29 @@ class Mouse:
         return bool(eq.get("belt")) if isinstance(eq, dict) else "belt" in eq
 
     @property
+    def has_boots(self) -> bool:
+        eq = self.equipment
+        return bool(eq.get("boots")) if isinstance(eq, dict) else "boots" in eq
+
+    @property
+    def has_armor(self) -> bool:
+        eq = self.equipment
+        return bool(eq.get("armor")) if isinstance(eq, dict) else "armor" in eq
+
+    @property
+    def has_cap(self) -> bool:
+        eq = self.equipment
+        return bool(eq.get("cap")) if isinstance(eq, dict) else "cap" in eq
+
+    @property
+    def immunity_turns(self) -> int:
+        return int(self.raw.get("immunityTurns", 0) or 0)
+
+    @property
+    def dash_cooldown(self) -> int:
+        return int(self.raw.get("dashCooldown", 0) or 0)
+
+    @property
     def coin_capacity(self) -> int:
         return 5 + (2 if self.has_belt else 0)
 
@@ -102,6 +125,32 @@ class World:
     enemies: list[dict[str, Any]] = field(default_factory=list)
     visited: set[Cell] = field(default_factory=set)
     spawn_points: list[Cell] = field(default_factory=list)  # центры отряда в начале каждого похода
+    _frontier_cache: set[Cell] = field(default_factory=set)  # инкрементально обновляемая граница
+
+    def _refresh_frontier(self, changed: Iterable[Cell]) -> None:
+        passable = self.passable
+        walls = self.walls
+        fc = self._frontier_cache
+        for x, y in changed:
+            for c in ((x, y), (x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y)):
+                if c in passable:
+                    cx, cy = c
+                    if (
+                        ((cx, cy - 1) not in passable and (cx, cy - 1) not in walls)
+                        or ((cx, cy + 1) not in passable and (cx, cy + 1) not in walls)
+                        or ((cx - 1, cy) not in passable and (cx - 1, cy) not in walls)
+                        or ((cx + 1, cy) not in passable and (cx + 1, cy) not in walls)
+                    ):
+                        fc.add(c)
+                    else:
+                        fc.discard(c)
+                else:
+                    fc.discard(c)
+
+    def add_wall(self, w: Cell) -> None:
+        self.walls.add(w)
+        self.passable.discard(w)
+        self._refresh_frontier((w,))
 
     def update(self, arena: dict[str, Any]) -> None:
         rid = str(arena.get("roundId"))
@@ -110,14 +159,19 @@ class World:
             self.round_id = rid
         self.turn = int(arena.get("turnNo", 0))
 
+        changed: list[Cell] = []
         for c in arena.get("cells") or []:
             v = cell(c)
-            self.passable.add(v)
-            self.walls.discard(v)  # сервер видит клетку проходимой — выученная «стена» была ошибкой
+            if v not in self.passable or v in self.walls:
+                self.passable.add(v)
+                self.walls.discard(v)  # сервер видит клетку проходимой — выученная «стена» была ошибкой
+                changed.append(v)
         for c in arena.get("walls") or []:
             w = cell(c)
-            self.walls.add(w)
-            self.passable.discard(w)
+            if w not in self.walls or w in self.passable:
+                self.walls.add(w)
+                self.passable.discard(w)
+                changed.append(w)
 
         # Добычу видим только в текущем обзоре: удаляем исчезнувшее в видимых клетках.
         visible = {cell(c) for c in arena.get("cells") or []}
@@ -147,9 +201,13 @@ class World:
 
         self.mice = [Mouse.parse(m) for m in arena.get("mice") or []]
         for m in self.mice:
-            self.passable.add(m.pos)
+            if m.pos not in self.passable or m.pos in self.walls:
+                self.passable.add(m.pos)
+                self.walls.discard(m.pos)  # где стоит мышь — там не стена
+                changed.append(m.pos)
             self.visited.add(m.pos)
-            self.walls.discard(m.pos)  # где стоит мышь — там не стена
+        if changed:
+            self._refresh_frontier(changed)
         self.enemies = list(arena.get("enemy") or [])
         # Следы врагов (последние 4 клетки) и позиции мышей: по ним только что прошли без люка.
         for e in self.enemies:
@@ -178,9 +236,8 @@ class World:
         return c in self.trodden and c not in self.traps
 
     def frontier(self) -> set[Cell]:
-        """Известные проходимые клетки, у которых есть неизвестный сосед."""
-        known = self.passable | self.walls
-        return {c for c in self.passable if any(n not in known for n in neighbors(c))}
+        """Известные проходимые клетки, у которых есть неизвестный сосед (O(1) кэш)."""
+        return set(self._frontier_cache)
 
     # --- шары ---
     def _roll(self, pos: Cell, d: Cell, steps: int, out: set[Cell] | None = None) -> tuple[Cell, Cell]:
@@ -211,7 +268,11 @@ class World:
                     seen.append((cell(b["position"]), d))
         ghosts = []
         for g in self.ghost_balls:
-            pos, d = self._roll(g["pos"], g["dir"], BALL_SPEED * max(1, self.turn - g["turn"]))
+            dt = self.turn - g["turn"]
+            if dt <= 0:
+                pos, d = g["pos"], g["dir"]
+            else:
+                pos, d = self._roll(g["pos"], g["dir"], BALL_SPEED * dt)
             if any(abs(pos[0] - s_[0]) + abs(pos[1] - s_[1]) <= 2 * BALL_SPEED for s_, _ in seen):
                 continue  # это тот же шар, что виден сейчас
             if pos in visible_cells:
@@ -247,12 +308,17 @@ class World:
     def guess_exit(self) -> Cell | None:
         """Выход — в центре круглой карты; сервер его не показывает (в API нет поля).
 
-        1) по дуге внешней стены (пересчёт раз в 10 ходов);
-        2) по ≥3 точкам спавна (они на окружности);
+        1) точный выход, если уже подтверждён эвакуацией (self.exit);
+        2) окружность по ≥3 точкам спавна — самая точная оценка (±1–2 клетки на всех раундах);
+        3) по дуге внешней стены (пересчёт раз в 10 ходов, не затирая удачную подгонку);
         иначе None — тогда мыши просто исследуют.
         """
         if self.exit:
             return self.exit
+        if len(self.spawn_points) >= 3:
+            sp_fit = fit_circle([(float(x), float(y)) for x, y in self.spawn_points])
+            if sp_fit is not None and 40.0 <= sp_fit[2] <= 1000.0:
+                return round(sp_fit[0]), round(sp_fit[1])
         if self.turn - self._circle_turn >= 10:
             # Не затираем найденный круг: при открытии новых сторон карты подгонка может не сойтись.
             self._circle = boundary_circle(self.passable | self.walls) or self._circle

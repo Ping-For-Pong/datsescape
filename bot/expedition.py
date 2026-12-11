@@ -104,10 +104,13 @@ class Expedition:
             return False
         if self.recall_rejected_turn >= self.start_turn:
             return False
-        # Новый отряд должен успеть дойти до выхода и обратно; иначе отзыв — просто штраф.
-        # Как оценку пути нового отряда берём текущее время пути до выхода.
+        # Новый отряд должен успеть дойти от спавна до выхода (~140 ходов на большой карте;
+        # на маленьких тестовых картах опираемся на max_eta).
         max_eta = max(eta.values(), default=0)
         if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN + max(2 * max_eta, 20):
+            return False
+        # Не отзываем первопроходца, если он уже близко к неизвестному выходу — пусть откроет его.
+        if w.exit is None and max_eta < 25 and w.guess_exit() is not None and len(w.passable) > 500:
             return False
         if sum(m.coins for m in w.mice) > MAX_RECALL_COINS:
             return False  # груз при отзыве сгорает — с заметным грузом не отзываем

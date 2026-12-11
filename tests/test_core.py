@@ -356,3 +356,96 @@ def test_viz_server_reads_whole_lines(tmp_path):
     assert read_chunk(p, nxt)[0] == b""
     assert record_path("../x", tmp_path) is None and record_path("r1", tmp_path) == p
     assert list_rounds(tmp_path)[0]["round"] == "r1"
+
+
+def test_dead_end_wall_does_not_trap_mouse_going_to_center():
+    """Мышь у внутренней кольцевой стены не застревает в ближайшем к центру тупике,
+    а выходит назад и идёт в обход к открытой границе (реальный кейс 18513)."""
+    # Коридор x=10, y=0..15; тупик в (9, 8) ближе к центру (0, 8), но закрыт стенами.
+    # Открытый проход вверх только в (10, 0) -> неизвестная (10, -1).
+    cells = [[10, y] for y in range(0, 16)] + [[9, 8]]
+    walls = (
+        [[9, y] for y in range(0, 16) if y != 8]
+        + [[8, 8]]
+        + [[11, y] for y in range(0, 16)]
+        + [[10, 16]]
+    )
+    arena = {
+        "roundId": "deadend",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": walls,
+        "mice": [{"id": "m1", "position": [9, 8], "speed": 5, "hp": 75, "facing": "left", "pocket": {"coins": 7}}],
+    }
+    st = Strategy()
+    st.world._circle = (0.0, 8.0, 20.0)
+    st.world._circle_turn = 10
+    cmds = st.decide(arena)
+    assert cmds and cmds[0]["path"][-1][1] < 8  # вышла из тупика (9,8) и пошла вверх к проходу (10,0)!
+
+
+def test_evacuation_confirms_exact_exit_cell():
+    st = Strategy()
+    a1 = {**ARENA, "turnNo": 100, "mice": [{"id": "m1", "position": [50, 50], "hp": 100, "pocket": {"coins": 3}}]}
+    st.decide(a1)
+    a2 = {
+        **ARENA,
+        "turnNo": 101,
+        "mice": [],
+        "moves": [{"mouseId": "m1", "alive": True, "position": [52, 50]}],
+    }
+    st.decide(a2)
+    assert st.world.exit == (52, 50)
+
+
+def test_defense_turns_to_face_backstab_threat():
+    # Враг сзади (слева от нас, смотрит вправо) может ударить в спину на 50 HP — мышь разворачивается лицом.
+    cells = [[x, 5] for x in range(0, 15)]
+    arena = {
+        "roundId": "def1",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": [],
+        "mice": [{"id": "m1", "position": [10, 5], "facing": "right", "speed": 5, "hp": 50,
+                  "immunityTurns": 0, "dashCooldown": 2, "pocket": {"coins": 3, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [4, 5], "facing": "right", "hp": 100, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0},
+                   "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd == {"id": "m1", "facing": "left"}
+
+
+def test_opportunistic_dash_kills_loaded_enemy():
+    # Наша мышь смотрит вправо, видит раненого врага с монетами спиной к нам в 4 клетках — убиваем рывком!
+    cells = [[x, 5] for x in range(0, 15)]
+    arena = {
+        "roundId": "atk1",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": [],
+        "mice": [{"id": "m1", "position": [2, 5], "facing": "right", "speed": 5, "hp": 100,
+                  "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [6, 5], "facing": "right", "hp": 50, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 2, "pocket": {"coins": 3, "cheese": 0},
+                   "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["target"] == "e1"
+    assert cmd["path"] == [[3, 5], [4, 5], [5, 5], [6, 5]]
+
+
+def test_ball_escape_when_standing_in_corridor():
+    # Мышь в коридоре под катящимся шаром — обязана свернуть в карман, даже если сосед по коридору тоже в danger.
+    cells = [[x, 5] for x in range(0, 12)] + [[5, 6]]
+    walls = [[x, 4] for x in range(0, 12)] + [[x, 6] for x in range(0, 12) if x != 5]
+    arena = {
+        "roundId": "esc",
+        "turnNo": 5,
+        "cells": cells,
+        "walls": walls,
+        "traps": [{"position": [1, 5], "type": "ball", "facing": "right", "active": True}],
+        "mice": [{"id": "m1", "position": [4, 5], "facing": "right", "speed": 5, "hp": 100, "pocket": {}}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1] == [5, 6]

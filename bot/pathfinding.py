@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import heapq
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from .world import Cell, neighbors
 
@@ -115,3 +115,77 @@ def dijkstra_dist(
                 parent[n] = c
                 heapq.heappush(heap, (nd, n))
     return parent, dist
+
+
+def multi_source_dijkstra(
+    seeds: Iterable[tuple[float, Cell]],
+    allowed: set[Cell],
+    trodden: set[Cell],
+    traps: set[Cell],
+    fresh_cost: float = 1.5,
+    trap_cost: float = 25.0,
+    query_cells: set[Cell] | None = None,
+    cutoff_margin: float = 40.0,
+    soft_danger: set[Cell] | None = None,
+    soft_cost: float = 8.0,
+) -> tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]:
+    """Обратный многоисточниковый Дейкстра по всей известной карте.
+
+    Для каждой достижимой клетки c из `allowed` считает минимальную стоимость добраться
+    до одного из seed-узлов (выход или клетки границы с оценкой оставшегося пути).
+
+    Если задан `query_cells`, поиск останавливается, как только все эти клетки (позиции
+    мышей) и запас `cutoff_margin` вокруг них гарантированно рассчитаны.
+    `soft_danger` (шары/временные коллизии) не разрывают граф глобально, а лишь добавляют
+    стоимость ожидания `soft_cost`, чтобы мышь не разворачивалась в 50-клеточный обход
+    из-за шара, который прокатится за 1 ход.
+    """
+    pot: dict[Cell, float] = {}
+    nxt: dict[Cell, Cell | None] = {}
+    src: dict[Cell, Cell] = {}
+    heap: list[tuple[float, int, int]] = []
+    for d0, c in seeds:
+        if c in allowed and d0 < pot.get(c, float("inf")):
+            pot[c] = d0
+            nxt[c] = None
+            src[c] = c
+            heapq.heappush(heap, (d0, c[0], c[1]))
+
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    pot_get = pot.get
+    inf = float("inf")
+    watch = (query_cells & allowed) if query_cells else set()
+    remaining = len(watch)
+    cutoff = inf
+    soft = soft_danger or set()
+
+    while heap:
+        d, x, y = heappop(heap)
+        if d > cutoff:
+            break
+        v = (x, y)
+        if d > pot_get(v, inf):
+            continue
+        if remaining > 0 and v in watch:
+            remaining -= 1
+            if remaining == 0:
+                cutoff = d + cutoff_margin
+        # Стоимость входа в v (мышь делает шаг u -> v).
+        if v in traps:
+            step = trap_cost
+        elif v in trodden:
+            step = 1.0
+        else:
+            step = fresh_cost
+        if v in soft:
+            step += soft_cost
+        nd = d + step
+        sv = src[v]
+        for u in ((x, y - 1), (x, y + 1), (x - 1, y), (x + 1, y)):
+            if u in allowed and nd < pot_get(u, inf):
+                pot[u] = nd
+                nxt[u] = v
+                src[u] = sv
+                heappush(heap, (nd, u[0], u[1]))
+    return pot, nxt, src
