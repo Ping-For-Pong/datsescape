@@ -452,9 +452,10 @@ def test_ball_escape_when_standing_in_corridor():
 
 
 def test_walked_intermediate_cells_marked_passable_no_phantom_frontier():
-    """Регрессия бага 18515/18516: промежуточные клетки пути не приходят в arena.cells,
-    но должны добавляться в world.passable, иначе в центре комнаты остаётся фантомная граница."""
-    # Комната 3x3 с «дырой» (5, 5), которую мышь прошла транзитом и отвернулась вверх.
+    """Регрессия бага 18515/18516:
+    1) Замкнутая 1-клеточная теневая дыра (5, 5) внутри комнаты игнорируется в пользу
+       открытого выхода из комнаты (y=6 -> y=7), а не удерживает мышь в комнате.
+    2) Промежуточные клетки пути (path[:steps]) добавляются в world.passable."""
     cells = [[x, y] for x in range(4, 7) for y in range(4, 7) if (x, y) != (5, 5)]
     walls = [[3, y] for y in range(3, 8)] + [[7, y] for y in range(3, 8)] + [[x, 3] for x in range(4, 7)]
     arena1 = {
@@ -469,8 +470,8 @@ def test_walked_intermediate_cells_marked_passable_no_phantom_frontier():
     st.world._circle = (5.0, -50.0, 80.0)
     st.world._circle_turn = 10
     cmd1 = st.decide(arena1)[0]
-    # Должна остановиться на (5, 5), а не разворачиваться обратно в комнату!
-    assert cmd1["path"][-1] == [5, 5]
+    # Игнорирует 1-клеточную полость (5, 5) и уходит через открытый выход вниз (y >= 7)!
+    assert cmd1["path"][-1][1] >= 7
     # Даже если мышь прошла (5, 5) транзитом и на следующем ходу (5, 5) не пришла в cells — она passable!
     st.last_paths["m1"] = [(5, 4), (5, 5), (4, 5)]
     arena2 = {
@@ -484,3 +485,67 @@ def test_walked_intermediate_cells_marked_passable_no_phantom_frontier():
     st.decide(arena2)
     assert (5, 5) in st.world.passable
     assert (5, 4) not in st.world.frontier()
+
+
+def test_coordinated_pairs_split_across_two_branches():
+    """Алгоритм Бургарда: 4 мыши на Т-образном перекрёстке делятся на 2 пары —
+    одна идёт в левый открытый коридор, вторая в правый (а не все 4 в одну точку)."""
+    cells = [[x, 0] for x in range(-20, 21)]
+    walls = [[x, -1] for x in range(-20, 21)] + [[x, 1] for x in range(-20, 21)]
+    arena = {
+        "roundId": "split",
+        "turnNo": 5,
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": f"m{i}", "position": [i - 2, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}}
+            for i in range(4)
+        ],
+    }
+    st = Strategy()
+    st.world.round_id = "split"
+    st.world._circle = (0.0, 200.0, 220.0)
+    st.world._circle_turn = 5
+    cmds = {c["id"]: c for c in st.decide(arena)}
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (i - 2) for i in range(4)]
+    assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
+
+
+def test_defense_does_not_freeze_when_lethal_even_after_turn():
+    # У мыши 20 HP: даже лобовой удар (20 HP) смертелен — не тратим ход на бесполезный поворот.
+    cells = [[x, 5] for x in range(0, 15)]
+    arena = {
+        "roundId": "def2",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": [],
+        "mice": [{"id": "m1", "position": [10, 5], "facing": "right", "speed": 5, "hp": 20,
+                  "immunityTurns": 0, "dashCooldown": 2, "pocket": {"coins": 1, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [4, 5], "facing": "right", "hp": 100, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0},
+                   "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert "facing" not in cmd
+
+
+def test_aggressive_two_mouse_focus_kill_on_zero_coin_enemy():
+    # Две наши мыши сзади от врага без монет (100 HP) — убиваем его фокусом (50 + 50 = 100)!
+    cells = [[x, y] for x in range(0, 12) for y in range(4, 7)]
+    arena = {
+        "roundId": "focus",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": [],
+        "mice": [
+            {"id": "m1", "position": [2, 5], "facing": "right", "speed": 5, "hp": 100,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+            {"id": "m2", "position": [6, 4], "facing": "down", "speed": 5, "hp": 100,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+        ],
+        "enemy": [{"id": "e1", "position": [6, 5], "facing": "right", "hp": 80, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0},
+                   "equipment": {}, "seenBy": ["m1", "m2"]}],
+    }
+    cmds = Strategy().decide(arena)
+    assert len(cmds) == 2 and all(c.get("target") == "e1" for c in cmds)

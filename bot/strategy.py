@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+from collections import deque
 from pathlib import Path
 
 from .combat import defense_command, enemy_danger_zone, plan_attacks
@@ -32,10 +33,14 @@ LOW_HP = 50  # с таким HP и меньше мышь строго предп
 RISK_COST = 4.0  # цена непроверенной клетки для раненой мыши (проверенная = 1)
 FRESH_COST = 1.5  # то же для здоровой: отряд сам тянется по чужим и своим следам
 TRAP_COOLDOWN_COST = 25.0  # штраф даже за временно выключенный люк
-ENEMY_ZONE_COST = 4.0  # мягкий штраф за проход рядом с готовым к рывку врагом
+ENEMY_ZONE_COST = 12.0  # усиленный штраф за проход рядом с врагом с готовым рывком
 STUCK_WINDOW = 10  # окно для детекта циклов (2–4 ходовых)
 ROOM_STUCK_WINDOW = 16  # если 16 ходов сидим в одной комнате ≤10×10 — блокируем битую границу
 IGNORED_FRONTIER_TTL = 30
+CAVITY_MIN_UNKNOWN = 25  # неизвестная полость <25 клеток внутри стен не может вести к центру (отсекаем!)
+SPREAD_RADIUS = 30  # радиус дисконтирования полезности Бургарда (разводим пары мышей по разным веткам!)
+SPREAD_PENALTY = 90.0  # штраф за выбор той же ветки границы другой парой мышей
+MAX_BALL_WAIT = 2  # макс. ходов ждать у короткого шара, потом идти в обход
 UNKNOWN_EXIT_ETA = 40.0  # оценка пути до выхода, если центр ещё не найден
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
@@ -67,6 +72,9 @@ class Strategy:
         self._prev_mice: dict[str, Mouse] = {}
         self._checked_bags: dict[str, set[Cell]] = {}  # мышь -> мешки, на которых уже стояли и не взяли
         self._ignored_frontiers: dict[Cell, int] = {}  # клетка границы -> до какого хода игнорировать (анти-цикл)
+        self._dead_cavities: set[Cell] = set()  # замкнутые неизвестные полости <25 клеток (никогда не станут больше)
+        self._turned_last: set[str] = set()  # мыши, стоявшие в повороте на прошлом ходу
+        self._ball_waits: dict[str, tuple[Cell, int]] = {}  # мышь -> (позиция, сколько ходов подряд ждёт шар)
         self._stats_round: str | None = None
         self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
         self._exit: tuple[Cell | None, Cell | None, dict[Cell, float]] = (None, None, {})
@@ -134,6 +142,9 @@ class Strategy:
             self._prev_mice = {}
             self._checked_bags.clear()
             self._ignored_frontiers.clear()
+            self._dead_cavities.clear()
+            self._turned_last.clear()
+            self._ball_waits.clear()
         now = {m.id: m for m in w.mice}
         moves = {str(mv.get("mouseId")): mv for mv in arena.get("moves") or []}
         for mid, m in self._prev_mice.items():
@@ -220,25 +231,109 @@ class Strategy:
             else:
                 w.add_wall(bad)
 
-    def _usable_frontiers(self, allowed: set[Cell], active_traps: set[Cell]) -> list[Cell]:
-        """Только реальные клетки границы: не игнорируемые и имеющие хотя бы одного проходимого неизвестного соседа."""
+    def _usable_frontiers(
+        self, allowed: set[Cell], active_traps: set[Cell], exit_cell: Cell | None
+    ) -> list[Cell]:
+        """Реальные открытые клетки границы с отсечением замкнутых теневых полостей (<25 клеток).
+
+        Если неизвестная область за границей целиком окружена стенами/известными клетками и
+        имеет <25 клеток (1–15 чёрных пикселей за углами в тупике), она математически не может
+        вести к центру карты. Т.к. известная карта только растёт, такие полости кэшируются
+        в self._dead_cavities навсегда на весь раунд.
+        """
         w = self.world
         known = w.passable | w.walls | w.blocked | active_traps
         ignored = self._ignored_frontiers
+        dead = self._dead_cavities
         turn = w.turn
-        out: list[Cell] = []
+        open_unk: set[Cell] = set()
+
+        def is_open_unknown(u: Cell) -> bool:
+            if u in dead:
+                return False
+            if u in open_unk:
+                return True
+            q = deque([u])
+            seen = {u}
+            while q and len(seen) < CAVITY_MIN_UNKNOWN:
+                cx, cy = q.popleft()
+                for nb in ((cx, cy - 1), (cx, cy + 1), (cx - 1, cy), (cx + 1, cy)):
+                    if nb not in known and nb not in seen:
+                        if nb in open_unk:
+                            open_unk.update(seen)
+                            return True
+                        if nb in dead:
+                            continue
+                        seen.add(nb)
+                        q.append(nb)
+            if len(seen) >= CAVITY_MIN_UNKNOWN:
+                open_unk.update(seen)
+                return True
+            dead.update(seen)
+            return False
+
+        raw_usable: list[Cell] = []
+        open_frontiers: list[Cell] = []
         for f in self._frontier:
             if f not in allowed or ignored.get(f, -1) >= turn:
                 continue
             fx, fy = f
-            if (
-                (fx, fy - 1) not in known
-                or (fx, fy + 1) not in known
-                or (fx - 1, fy) not in known
-                or (fx + 1, fy) not in known
-            ):
-                out.append(f)
-        return out
+            unk_nbs = [
+                nb
+                for nb in ((fx, fy - 1), (fx, fy + 1), (fx - 1, fy), (fx + 1, fy))
+                if nb not in known
+            ]
+            if not unk_nbs:
+                continue
+            raw_usable.append(f)
+            # В самой центральной зоне (≤25 клеток от оценки выхода) не отсекаем мелкие полости.
+            near_center = exit_cell is not None and manhattan(f, exit_cell) <= CENTER_SWEEP_RADIUS
+            if near_center or any(is_open_unknown(u) for u in unk_nbs):
+                open_frontiers.append(f)
+        return open_frontiers if open_frontiers else raw_usable
+
+    def _make_seeds(
+        self,
+        exit_cell: Cell | None,
+        allowed: set[Cell],
+        usable_fr: list[Cell],
+        penalized_centers: list[Cell] | None = None,
+    ) -> list[tuple[float, Cell]]:
+        """Формируем seed-веса для multi_source_dijkstra с опциональным дисконтированием Бургарда."""
+        w = self.world
+        seeds: list[tuple[float, Cell]] = []
+        pen = penalized_centers or []
+
+        def spread_pen(f: Cell) -> float:
+            if not pen:
+                return 0.0
+            for px, py in pen:
+                if abs(f[0] - px) + abs(f[1] - py) <= SPREAD_RADIUS:
+                    return SPREAD_PENALTY
+            return 0.0
+
+        if w.exit is not None:
+            if w.exit in allowed:
+                seeds.append((0.0, w.exit))
+            ex, ey = w.exit
+            for f in usable_fr:
+                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey) + 5.0 + spread_pen(f), f))
+        elif exit_cell is not None:
+            ex, ey = exit_cell
+            for f in usable_fr:
+                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey) + spread_pen(f), f))
+            for c in allowed:
+                if c not in w.visited:
+                    dx = c[0] - ex
+                    dy = c[1] - ey
+                    if abs(dx) <= CENTER_SWEEP_RADIUS and abs(dy) <= CENTER_SWEEP_RADIUS:
+                        r = math.hypot(dx, dy)
+                        if r <= CENTER_SWEEP_RADIUS:
+                            seeds.append((1.2 * r, c))
+        else:
+            for f in usable_fr:
+                seeds.append((spread_pen(f), f))
+        return seeds
 
     def _build_global_fields(
         self,
@@ -250,37 +345,14 @@ class Strategy:
         soft_danger: set[Cell],
         need_wounded: bool,
     ) -> tuple[
+        list[Cell],
         tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]],
         tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
     ]:
-        """Строим глобальные поля потенциалов по всей известной карте (1–2 быстрых прохода)."""
+        """Строим базовые глобальные поля потенциалов по всей известной карте."""
         w = self.world
-        seeds: list[tuple[float, Cell]] = []
-        usable_fr = self._usable_frontiers(allowed, active_traps)
-
-        if w.exit is not None:
-            if w.exit in allowed:
-                seeds.append((0.0, w.exit))
-            ex, ey = w.exit
-            for f in usable_fr:
-                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey) + 5.0, f))
-        elif exit_cell is not None:
-            ex, ey = exit_cell
-            for f in usable_fr:
-                seeds.append((INWARD_K * math.hypot(f[0] - ex, f[1] - ey), f))
-            # Когда дошли до окрестности оценки центра, прочёсываем непосещённые клетки,
-            # чтобы наступить на точный телепорт и зафиксировать w.exit.
-            for c in allowed:
-                if c not in w.visited:
-                    dx = c[0] - ex
-                    dy = c[1] - ey
-                    if abs(dx) <= CENTER_SWEEP_RADIUS and abs(dy) <= CENTER_SWEEP_RADIUS:
-                        r = math.hypot(dx, dy)
-                        if r <= CENTER_SWEEP_RADIUS:
-                            seeds.append((1.2 * r, c))
-        else:
-            for f in usable_fr:
-                seeds.append((0.0, f))
+        usable_fr = self._usable_frontiers(allowed, active_traps, exit_cell)
+        seeds = self._make_seeds(exit_cell, allowed, usable_fr)
 
         q_healthy = {m.pos for m in w.mice if m.hp > LOW_HP} or {m.pos for m in w.mice}
         q_wounded = {m.pos for m in w.mice if m.hp <= LOW_HP}
@@ -308,7 +380,84 @@ class Strategy:
             if need_wounded
             else None
         )
-        return healthy, wounded
+        return usable_fr, healthy, wounded
+
+    def _build_coordinated_fields(
+        self,
+        exit_cell: Cell | None,
+        allowed: set[Cell],
+        trodden: set[Cell],
+        trap_all: set[Cell],
+        usable_fr: list[Cell],
+        soft_danger: set[Cell],
+        base_healthy: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]],
+        base_wounded: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
+    ) -> dict[str, tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]]:
+        """Координированное разделение отряда (Burgard et al.): пары мышей идут на разные ветки!
+
+        Мыши делятся стабильно (по отсортированному id) на пары по 2 (2 + 2 + 1).
+        Первая пара берёт лучшую ветку границы; для каждой следующей пары ветки в радиусе
+        SPREAD_RADIUS от уже занятых получают штраф SPREAD_PENALTY, заставляя пары расходиться
+        в разные проходы (например, по часовой и против часовой по кольцу).
+        Если выход уже подтверждён или мышь несёт полный карман домой — идёт по прямому базовому полю.
+        """
+        w = self.world
+        out: dict[str, tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]] = {}
+        if w.exit is not None or len(w.mice) <= 2 or len(usable_fr) <= 2:
+            for m in w.mice:
+                out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
+            return out
+
+        stable = sorted(w.mice, key=lambda m: m.id)
+        groups = [stable[i : i + 2] for i in range(0, len(stable), 2)]
+        taken_seeds: list[Cell] = []
+
+        for g_idx, grp in enumerate(groups):
+            if g_idx == 0:
+                pot_h, nxt_h, src_h = base_healthy
+                for m in grp:
+                    out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
+                s0 = src_h.get(grp[0].pos)
+                if s0 is not None:
+                    taken_seeds.append(s0)
+                continue
+
+            seeds = self._make_seeds(exit_cell, allowed, usable_fr, penalized_centers=taken_seeds)
+            q_grp = {m.pos for m in grp}
+            grp_h = multi_source_dijkstra(
+                seeds,
+                allowed,
+                trodden,
+                trap_all,
+                fresh_cost=FRESH_COST,
+                trap_cost=TRAP_COOLDOWN_COST,
+                query_cells=q_grp,
+                soft_danger=soft_danger,
+            )
+            grp_w = (
+                multi_source_dijkstra(
+                    seeds,
+                    allowed,
+                    trodden,
+                    trap_all,
+                    fresh_cost=RISK_COST,
+                    trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells={m.pos for m in grp if m.hp <= LOW_HP},
+                    soft_danger=soft_danger,
+                )
+                if any(m.hp <= LOW_HP for m in grp)
+                else None
+            )
+            for m in grp:
+                if m.coins >= m.coin_capacity:
+                    # Полный карман — всегда кратчайшим путём без искусственного разброса.
+                    out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
+                else:
+                    out[m.id] = grp_w if (m.hp <= LOW_HP and grp_w is not None) else grp_h
+            sg = grp_h[2].get(grp[0].pos)
+            if sg is not None:
+                taken_seeds.append(sg)
+        return out
 
     def decide(self, arena: dict) -> list[dict]:
         w = self.world
@@ -360,7 +509,7 @@ class Strategy:
                 log.info("Анти-цикл: мышь %s в %s — временно игнорируем локальную границу", m.id[:8], m.pos)
 
         need_wounded = any(m.hp <= LOW_HP for m in w.mice)
-        healthy_field, wounded_field = self._build_global_fields(
+        usable_fr, healthy_field, wounded_field = self._build_global_fields(
             exit_cell, allowed, trodden, trap_all, active_traps, soft_danger, need_wounded
         )
         pot_h, nxt_h, src_h = healthy_field
@@ -375,10 +524,15 @@ class Strategy:
             allowed = w.passable - w.walls - w.blocked - active_traps
             if w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
                 allowed.add(w.exit)
-            healthy_field, wounded_field = self._build_global_fields(
+            usable_fr, healthy_field, wounded_field = self._build_global_fields(
                 exit_cell, allowed, trodden, trap_all, active_traps, soft_danger, need_wounded
             )
             pot_h, nxt_h, src_h = healthy_field
+
+        mouse_fields = self._build_coordinated_fields(
+            exit_cell, allowed, trodden, trap_all, usable_fr, soft_danger, healthy_field, wounded_field
+        )
+        self._ball_waits = {k: v for k, v in self._ball_waits.items() if k in alive}
 
         runner = self.ring.pick(w) if self.mode == "ring" else None
         self.want_recall = bool(self.expedition.recall_now and runner is None)
@@ -388,11 +542,10 @@ class Strategy:
         if self.mode == "normal":
             attack_cmds = plan_attacks(w, w.mice, danger)
 
-        # Очередность: сначала мыши, которые стоят на месте (лечение/поворот), потом ближайшие к центру,
-        # чтобы передние освобождали клетки задним в узких коридорах.
         self._ends = set()
         claimed: set[Cell] = set()
         commands: list[dict] = []
+        next_turned: set[str] = set()
 
         # Пре-резервация конечных клеток для атакующих рывков (stop-клетки) и обязательного лечения/защиты.
         pre_cmds: dict[str, dict] = {}
@@ -408,10 +561,12 @@ class Strategy:
                     pre_cmds[m.id] = {"id": m.id, "heal": 1}
                     self._ends.add(m.pos)
                     continue
-                def_cmd = defense_command(w, m)
+                def_cmd = defense_command(w, m, turned_last_turn=(m.id in self._turned_last))
                 if def_cmd is not None:
                     pre_cmds[m.id] = def_cmd
                     self._ends.add(m.pos)
+                    if "facing" in def_cmd:
+                        next_turned.add(m.id)
                     continue
 
         # Сортируем оставшихся: впереди те, кто ближе к выходу (уменьшает заторы).
@@ -430,17 +585,22 @@ class Strategy:
             elif self.mode == "balls":
                 cmd = ball_hunt(w, m, safe, danger)
             if cmd is None:
-                field = wounded_field if (m.hp <= LOW_HP and wounded_field is not None) else healthy_field
-                cmd = self._decide_mouse(m, field, danger, active_traps, trap_all, temp_blocked, enemy_zone, claimed, eta[m.id])
+                field = mouse_fields[m.id]
+                cmd = self._decide_mouse(
+                    m, field, danger, active_traps, trap_all, temp_blocked, enemy_zone, claimed, eta[m.id],
+                    allowed, trodden, usable_fr,
+                )
             if cmd:
                 if cmd.get("path"):
                     self._ends.add(tuple(cmd["path"][-1]))
+                    self._ball_waits.pop(m.id, None)
                 else:
                     self._ends.add(m.pos)
                 commands.append(cmd)
             else:
                 self._ends.add(m.pos)
 
+        self._turned_last = next_turned
         self.last_paths = {
             c["id"]: [tuple(p) for p in c["path"]]
             for c in commands
@@ -459,6 +619,9 @@ class Strategy:
         enemy_zone: set[Cell],
         claimed: set[Cell],
         eta: float,
+        allowed: set[Cell],
+        trodden: set[Cell],
+        usable_fr: list[Cell],
     ) -> dict | None:
         w = self.world
         pot, nxt, src = field
@@ -466,7 +629,7 @@ class Strategy:
 
         turns_left = ROUND_TURNS - w.turn
         fresh = RISK_COST if m.hp <= LOW_HP else FRESH_COST
-        cautious = m.coins >= 2 or m.hp <= LOW_HP
+        cautious = m.coins >= 1 or m.hp <= 65
 
         def passable(c: Cell) -> bool:
             return (
@@ -530,7 +693,10 @@ class Strategy:
             and manhattan(m.pos, w.exit) <= m.speed + 4
         )
         if not avoid_empty_exit:
-            cmd = self._follow_potential(m, pot, nxt, src, exit_cell, danger, active_traps, temp_blocked, claimed)
+            cmd = self._follow_potential(
+                m, pot, nxt, src, exit_cell, danger, active_traps, temp_blocked, claimed,
+                allowed, trodden, trap_all, usable_fr, fresh,
+            )
             if cmd is not None:
                 return cmd
 
@@ -641,6 +807,11 @@ class Strategy:
         active_traps: set[Cell],
         temp_blocked: set[Cell],
         claimed: set[Cell],
+        allowed: set[Cell],
+        trodden: set[Cell],
+        trap_all: set[Cell],
+        usable_fr: list[Cell],
+        fresh: float,
     ) -> dict | None:
         """Идём по глобальному полю потенциалов к выходу или лучшей границе + пробиваем неизвестность."""
         w = self.world
@@ -682,11 +853,39 @@ class Strategy:
             seen.add(step)
             cur = step
 
-        # Если мы уже вплотную к линии шара и стоим в безопасности — смотрим в сторону прохода
-        # и ждём 1 ход (не уходим в fallback назад!).
+        # Если мы уже вплотную к линии шара и стоим в безопасности:
+        # ждём не больше MAX_BALL_WAIT (2) ходов подряд; если шар в коротком коридоре и держит
+        # проход постоянно (кейс d40d18 в 18516) — пересчитываем маршрут в обход danger!
         if blocked_by_ball and not path and m.pos not in danger and blocked_step is not None:
-            face = VEC_TO_DIR.get((blocked_step[0] - m.pos[0], blocked_step[1] - m.pos[1]), m.facing)
-            return {"id": m.id, "facing": face}
+            prev_w = self._ball_waits.get(m.id)
+            waits = (prev_w[1] + 1) if (prev_w and prev_w[0] == m.pos) else 1
+            self._ball_waits[m.id] = (m.pos, waits)
+            if waits <= MAX_BALL_WAIT:
+                face = VEC_TO_DIR.get((blocked_step[0] - m.pos[0], blocked_step[1] - m.pos[1]), m.facing)
+                return {"id": m.id, "facing": face}
+            # Превышен лимит ожидания: строим обходной маршрут с жёстким запретом danger.
+            hard_allowed = allowed - danger - temp_blocked
+            seeds = self._make_seeds(exit_cell, hard_allowed, [f for f in usable_fr if f in hard_allowed])
+            pot2, nxt2, src2 = multi_source_dijkstra(
+                seeds, hard_allowed, trodden, trap_all, fresh_cost=fresh, trap_cost=TRAP_COOLDOWN_COST,
+                query_cells={m.pos},
+            )
+            if m.pos in pot2:
+                alt_path: list[Cell] = []
+                alt_seen: set[Cell] = {m.pos}
+                ac = m.pos
+                while len(alt_path) < m.speed:
+                    st_nb = nxt2.get(ac)
+                    if st_nb is None or st_nb in alt_seen:
+                        break
+                    alt_path.append(st_nb)
+                    alt_seen.add(st_nb)
+                    ac = st_nb
+                if alt_path:
+                    self._ball_waits.pop(m.id, None)
+                    self.targets[m.id] = (src2.get(m.pos, ac), w.turn)
+                    return self._finalize_path(m, alt_path, claimed)
+            return None
 
         # Достигли seed-узла до исчерпания speed:
         # 1) Если это подтверждённый выход — останавливаемся ровно на нём (фаза 8 эвакуирует!).

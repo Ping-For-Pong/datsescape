@@ -89,8 +89,13 @@ def _total_damage(attacker_facings: list[str], target_facing: str, has_armor: bo
     return sum(dmgs)
 
 
-def defense_command(w: World, m: Mouse) -> dict | None:
-    """Защита в фазе 3 (срабатывает ДО рывков и ударов): экстренное лечение или поворот лицом."""
+def defense_command(w: World, m: Mouse, turned_last_turn: bool = False) -> dict | None:
+    """Защита в фазе 3 (срабатывает ДО рывков и ударов): экстренное лечение или поворот лицом.
+
+    Не замораживаем мышь поворотом на месте, если:
+    - даже после поворота урон остаётся смертельным (лучше уйти или ударить в ответ);
+    - мышь уже поворачивалась на месте в прошлом ходу (иначе её зажимает толпа).
+    """
     if not COMBAT_ENABLED:
         return None
     threats = _incoming_threats(w, m)
@@ -102,11 +107,17 @@ def defense_command(w: World, m: Mouse) -> dict | None:
     # Если удар смертелен, а у нас есть сыр и HP < 100 — лечимся (фаза 3 восстанавливает +50 HP до удара).
     if cur_dmg >= m.hp and m.cheese > 0 and m.hp < 100:
         return {"id": m.id, "heal": 1}
+    if turned_last_turn:
+        return None
     best_face = min(DIRS.keys(), key=lambda f: _total_damage(threats, f, m.has_armor))
     best_dmg = _total_damage(threats, best_face, m.has_armor)
-    saved = cur_dmg - best_dmg
-    # Поворачиваемся лицом, если это спасает жизнь или снимает ≥20 урона при грузе/низком HP.
-    if saved >= 20 and (cur_dmg >= m.hp or m.coins > 0 or m.hp <= 75):
+    if best_face == m.facing or best_dmg >= cur_dmg:
+        return None
+    # Поворачиваемся лицом, ТОЛЬКО если это реально спасает от смерти прямо сейчас
+    # либо срезает чистый бэкстаб (50 -> 20) на мыши с ценным грузом (≥2 монет).
+    if cur_dmg >= m.hp and best_dmg < m.hp:
+        return {"id": m.id, "facing": best_face}
+    if cur_dmg >= 50 and (cur_dmg - best_dmg) >= 30 and m.coins >= 2:
         return {"id": m.id, "facing": best_face}
     return None
 
@@ -160,11 +171,14 @@ def _find_dash(
 
 
 def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, dict]:
-    """Оппортунистические и скоординированные атаки отряда (добываем гружёные мешки и киллы).
+    """Активные одиночные и скоординированные атаки отряда.
 
-    Атакуем только с высокой выгодой:
-      1. Гарантированное убийство (в одиночку или фокусом 2 мышей) врага с монетами или уязвимого.
-      2. Бесплатный удар в спину (50 HP) по богатому врагу (≥3 монет), если мы сами здоровы и в безопасности.
+    Приоритеты:
+      1. Одиночное гарантированное убийство (любого врага с монетами или при здоровом HP).
+      2. Координация 2–3 мышей на гарантированное убийство ЛЮБОГО врага рядом (в т.ч. без монет —
+         снимает угрозу, даёт +1 очко и мешок с экипировкой).
+      3. Контратака / бэкстаб (50 HP) по любому врагу без брони рядом или добивание раненого
+         (30 HP по врагу с HP ≤ 55 / с ≥2 монет), если наша мышь здорова и не везёт полный карман.
     """
     if not COMBAT_ENABLED or not w.enemies:
         return {}
@@ -173,7 +187,7 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
     used_stops: set[Cell] = set()
     used_mice: set[str] = set()
 
-    # Сортируем врагов по ценности: сначала с монетами, потом с меньшим HP.
+    # Сортируем врагов по ценности: сначала с монетами, потом без брони и с меньшим HP.
     targets = sorted(
         w.enemies,
         key=lambda e: (-_enemy_coins(e), _eq_has(e, "armor"), float(e.get("hp", 100))),
@@ -192,8 +206,8 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
         for m in mice:
             if m.id in used_mice:
                 continue
-            # Не тратим иммунитет спавна ради пустого врага; не рискуем полным карманом.
-            if m.immunity_turns > 0 and e_coins < 4:
+            # Иммунитет спавна не тратим ради пустого врага; с полным карманом не лезем в драку без монет.
+            if m.immunity_turns > 0 and e_coins < 3:
                 continue
             if m.coins >= m.coin_capacity and e_coins == 0:
                 continue
@@ -212,7 +226,7 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
         # 1. Одиночное гарантированное убийство.
         if not e_armor:
             for m, steps, need_boost, dmg in options:
-                if dmg >= e_hp and (e_coins >= 1 or (m.coins <= 2 and m.hp >= 60)):
+                if dmg >= e_hp and (e_coins >= 1 or (m.coins <= 3 and m.hp >= 50)):
                     cmd: dict[str, Any] = {
                         "id": m.id,
                         "target": str(e["id"]),
@@ -227,14 +241,16 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
             if any(c.get("target") == str(e["id"]) for c in cmds.values()):
                 continue
 
-        # 2. Координация 2–3 мышей на убийство гружёного врага (≥2 монет, или ≥1 если без брони).
-        if len(options) >= 2 and (e_coins >= 2 or (e_coins >= 1 and not e_armor)):
+        # 2. Координация 2–3 мышей на убийство ЛЮБОГО врага рядом (особенно эффективно при движении парами).
+        if len(options) >= 2:
             chosen: list[tuple[Mouse, list[Cell], bool, int]] = []
             stops_local: set[Cell] = set()
             total_dmg = 0
             armor_left = e_armor
             for opt in options:
                 m, steps, need_boost, dmg = opt
+                if e_coins == 0 and (m.coins >= 3 or need_boost):
+                    continue
                 stop = steps[-1] if steps else m.pos
                 if stop in stops_local:
                     continue
@@ -246,7 +262,7 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
                     total_dmg += dmg
                 if total_dmg >= e_hp:
                     break
-            if total_dmg >= e_hp:
+            if total_dmg >= e_hp and chosen:
                 for m, steps, need_boost, _ in chosen:
                     cmd = {
                         "id": m.id,
@@ -260,21 +276,30 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
                     used_stops.add(steps[-1] if steps else m.pos)
                 continue
 
-        # 3. Бесплатный бэкстаб (50 HP) по богатому врагу (≥3 монет) без брони.
-        if e_coins >= 3 and not e_armor:
-            e_cd = int(e.get("dashCooldown", 0) or 0)
-            ef = str(e.get("facing", "up"))
+        # 3. Агрессивный бэкстаб (50 HP) по любому врагу без брони рядом
+        #    или удар сбоку (30 HP) по раненому (≤55 HP) / гружёному (≥2 монет) врагу.
+        if not e_armor:
             for m, steps, need_boost, dmg in options:
-                if dmg >= 50 and not need_boost and m.hp >= 75 and m.coins < m.coin_capacity:
-                    if e_cd > 0 or not _in_fov_halfplane(ep, ef, m.pos):
-                        cmds[m.id] = {
-                            "id": m.id,
-                            "target": str(e["id"]),
-                            "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
-                        }
-                        used_mice.add(m.id)
-                        used_stops.add(steps[-1] if steps else m.pos)
-                        break
+                if need_boost or m.hp < 60 or m.coins > 2:
+                    continue
+                if dmg >= 50 and len(steps) <= 7:
+                    cmds[m.id] = {
+                        "id": m.id,
+                        "target": str(e["id"]),
+                        "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
+                    }
+                    used_mice.add(m.id)
+                    used_stops.add(steps[-1] if steps else m.pos)
+                    break
+                if dmg >= 30 and len(steps) <= 5 and (e_hp <= 55 or e_coins >= 2):
+                    cmds[m.id] = {
+                        "id": m.id,
+                        "target": str(e["id"]),
+                        "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
+                    }
+                    used_mice.add(m.id)
+                    used_stops.add(steps[-1] if steps else m.pos)
+                    break
 
     return cmds
 
