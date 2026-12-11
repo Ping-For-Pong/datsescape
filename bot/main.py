@@ -53,7 +53,7 @@ def run() -> None:
             commands = strategy.decide(arena)
             calc_ms = (time.monotonic() - t0) * 1000
 
-            if not cfg.dry_run and (commands or strategy.want_recall):
+            if not cfg.dry_run and strategy.world.mice and (commands or strategy.want_recall):
                 if strategy.want_recall:
                     log.info("Отзыв отряда")
                 resp = api.move(key[0], key[1], commands, recall=strategy.want_recall)

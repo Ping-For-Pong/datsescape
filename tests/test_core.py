@@ -224,3 +224,17 @@ def test_warm_start_restores_map(tmp_path):
     st = Strategy()
     assert st.warm_start(rec, ARENA["roundId"], 125) == 2
     assert (50, 50) in st.world.walls and (11, 8) in st.world.traps
+
+
+def test_exploration_target_is_kept():
+    # Длинный коридор: цель разведки не должна меняться от хода к ходу.
+    cells = [[x, 0] for x in range(0, 30)]
+    st = Strategy()
+    a1 = {"roundId": "k", "turnNo": 1, "cells": cells, "walls": [],
+          "mice": [{"id": "a", "position": [15, 0], "speed": 5, "hp": 100, "pocket": {}}]}
+    st.decide(a1)
+    t1 = st.targets["a"][0]
+    a2 = {**a1, "turnNo": 2, "mice": [{"id": "a", "position": [15 + (5 if t1[0] > 15 else -5), 0],
+                                       "speed": 5, "hp": 100, "pocket": {}}]}
+    st.decide(a2)
+    assert st.targets["a"][0] == t1

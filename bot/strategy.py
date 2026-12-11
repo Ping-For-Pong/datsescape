@@ -21,6 +21,7 @@ EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 RETURN_DETOUR = 4  # на сколько шагов можно отклониться за добычей по дороге к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
 SEARCH_RADIUS = 60  # глубина поиска пути от мыши (по известным и неизвестным клеткам)
+TARGET_KEEP_TURNS = 40  # сколько ходов держать цель разведки
 INWARD_K = float(os.environ.get("DATS_INWARD_K", "1.0"))  # тяга разведки к центру карты
 
 
@@ -36,6 +37,8 @@ class Strategy:
         self.mode = "normal"
         self.last_paths: dict[str, list[Cell]] = {}
         self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
+        self.targets: dict[str, tuple[Cell, int]] = {}  # мышь -> (цель разведки, ход выбора)
+        self._frontier: set[Cell] = set()
 
     def warm_start(self, record_file: Path, round_id: str, before_turn: int) -> int:
         """После перезапуска восстановить память о карте из записи текущего раунда.
@@ -102,6 +105,9 @@ class Strategy:
         w.update(arena)
         self.learn_from_moves(arena)
         self.mode = read_mode()
+        self._frontier = w.frontier()
+        alive = {m.id for m in w.mice}
+        self.targets = {k: v for k, v in self.targets.items() if k in alive}
         danger = w.ball_danger()
         claimed: set[Cell] = set()
         commands: list[dict] = []
@@ -185,7 +191,11 @@ class Strategy:
 
         # 3. Исследование: граница известной карты, с уклоном к центру (там выход и, судя по
         #    тестам, добыча). Своя клетка не цель: путь к ней пустой и мышь стоит.
-        frontier = [c for c in w.frontier() if dist.get(c, 0) > 0 and c not in claimed]
+        #    Цель держим, пока не дойдём (иначе мышь качается туда-обратно: на тесте 120 ходов).
+        kept = self._kept_target(m, dist, w.turn)
+        if kept is not None:
+            return self._go(m, tree, kept, claimed, claim_radius=3)
+        frontier = [c for c in self._frontier if dist.get(c, 0) > 0 and c not in claimed]
         if frontier:
             center = exit_cell
             if center is None:
@@ -193,7 +203,9 @@ class Strategy:
             else:
                 def key(c: Cell) -> float:
                     return dist[c] + INWARD_K * ((c[0] - center[0]) ** 2 + (c[1] - center[1]) ** 2) ** 0.5
-            return self._go(m, tree, min(frontier, key=key), claimed, claim_radius=3)
+            target = min(frontier, key=key)
+            self.targets[m.id] = (target, w.turn)
+            return self._go(m, tree, target, claimed, claim_radius=3)
 
         # 4. Запасной вариант: идти через неизвестность к центру (или как можно дальше).
         others = [c for c in tree if c != m.pos and c not in claimed]
@@ -202,7 +214,21 @@ class Strategy:
                 target = min(others, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
             else:
                 target = max(others, key=dist.__getitem__)
+            self.targets[m.id] = (target, w.turn)
             return self._go(m, tree, target, claimed)
+        return None
+
+    def _kept_target(self, m: Mouse, dist: dict[Cell, int], turn: int) -> Cell | None:
+        """Прошлая цель разведки, если она ещё имеет смысл."""
+        prev = self.targets.get(m.id)
+        if prev is None:
+            return None
+        target, since = prev
+        w = self.world
+        still_useful = target not in w.passable or target in self._frontier  # неизвестная или граница
+        if dist.get(target, 0) > 0 and still_useful and turn - since <= TARGET_KEEP_TURNS:
+            return target
+        del self.targets[m.id]
         return None
 
     # --- помощники ---

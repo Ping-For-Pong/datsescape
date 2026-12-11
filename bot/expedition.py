@@ -74,6 +74,7 @@ class Expedition:
         self.prev_pos = {m.id: m.pos for m in w.mice}
         self._coins_prev = {m.id: m.coins for m in w.mice}
         if not ids:
+            self.recall_now = False  # мышей нет — отзывать некого (иначе сервер ругается)
             return
 
         if not self.returning:
