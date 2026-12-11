@@ -1013,7 +1013,58 @@ def test_ball_bounce_off_danger_triggers_temp_block():
             "mice": [{"id": "m1", "position": [10, 5], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}],
         }
         st.decide(arena)
-    assert st.temp_block.get((10, 5), 0) > 12
+    assert st.ball_block.get((10, 5), 0) > 12
+
+
+def test_combat_accounts_for_enemy_cheese_and_retaliation_risk():
+    """Пункт Гоши #5: не прыгаем в несмертельный размен с высоким ответным риском
+    и учитываем возможный хил врага сыром (+50 HP в фазе 3 до удара)."""
+    cells = [[x, 5] for x in range(0, 15)]
+    # Враг e1 (50 HP, 1 сыр — может отлечиться до 100 в фазе 3!) стоит в окружении e2 (cd=0, смотрит влево).
+    # Наша мышь m1 (75 HP, 0 монет) смотрит вправо (удар 50 по e1, но ответный риск от e2 — смертельный/высокий).
+    arena = {
+        "roundId": "ev_atk",
+        "turnNo": 10,
+        "cells": cells,
+        "walls": [],
+        "mice": [
+            {"id": "m1", "position": [3, 5], "facing": "right", "speed": 5, "hp": 75,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [7, 5], "facing": "right", "hp": 50, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 1},
+             "equipment": {}, "seenBy": ["m1"]},
+            {"id": "e2", "position": [10, 5], "facing": "left", "hp": 100, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0},
+             "equipment": {}, "seenBy": ["m1"]},
+        ],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert "target" not in cmd
+
+
+def test_ball_block_hard_excluded_prevents_two_turn_pingpong():
+    """Регрессия 18521 (t=305..320): после блокировки прохода с шаром в ball_block,
+    клетка жёстко исключается из allowed — мышь уходит в обход, а не прыгает обратно к шару."""
+    # Коридор x=0..15, y=5; выход/центр справа (400, 5), но на (11, 5) стоит ball_block;
+    # открытая граница слева на x=0 (обход!). Мышь в (7, 5) должна идти ВЛЕВО, а не возвращаться к (10, 5)!
+    cells = [[x, 5] for x in range(0, 15)]
+    walls = [[x, 4] for x in range(0, 15)] + [[x, 6] for x in range(0, 15)]
+    arena = {
+        "roundId": "noping",
+        "turnNo": 20,
+        "size": [800, 10],
+        "cells": cells,
+        "walls": walls,
+        "mice": [{"id": "m1", "position": [7, 5], "speed": 5, "hp": 100, "facing": "left", "pocket": {}}],
+    }
+    st = Strategy()
+    st.world.round_id = "noping"
+    st._stats_round = "noping"
+    st.ball_block[(11, 5)] = 35
+    cmd = st.decide(arena)[0]
+    assert cmd["path"][-1][0] < 7
 
 
 def test_combat_death_without_moves_entry_is_not_counted_as_evacuation():

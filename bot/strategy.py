@@ -31,7 +31,9 @@ ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
 HEAL_BELOW = 75  # лечимся даже с 75 HP: любой шар (−75 HP) иначе убивает мгновенно с сыром в кармане!
 LOW_HP = 50  # с таким HP и меньше мышь строго предпочитает проверенные клетки
 SHELTER_COINS = 4  # с ≥4 монет (даже в поясе на 7) мышь бережём в эскорте позади сапёра
-BALL_REROUTE_TTL = 10  # на сколько ходов блокировать запертый коротким шаром проход (анти-цикл)
+BALL_REROUTE_TTL = 16  # на сколько ходов ЖЁСТКО исключать запертый шаром проход из allowed (анти-пинг-понг)
+COMMIT_RADIUS = 18  # радиус бонуса верности выбранной ветке сапёра (убирает качание между 2 ветками)
+COMMIT_BONUS = 18.0
 RISK_COST = 6.0  # цена непроверенной клетки для одиночной раненой мыши (проверенная = 1)
 FRESH_COST = 1.8  # цена непроверенной клетки для сапёра-первопроходца
 FOLLOWER_FRESH_COST = 8.0  # здоровые ведомые идут строго по trodden-следу за сапёром
@@ -56,7 +58,7 @@ CENTER_SWEEP_RADIUS = 25  # радиус поиска точной клетки 
 SPAWN_CLEAR_RADIUS = 30
 TARGET_KEEP_TURNS = 40
 # >2 обязательно: при 1.0 любой обход стены лабиринта вглубь оценивается хуже топтания у края.
-INWARD_K = float(os.environ.get("DATS_INWARD_K", "2.8"))
+INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.5"))
 
 
 def manhattan(a: Cell, b: Cell) -> int:
@@ -77,6 +79,7 @@ class Strategy:
         self._history: dict[str, list[Cell]] = {}
         self._ends: set[Cell] = set()  # конечные клетки наших мышей на этом ходу
         self.temp_block: dict[Cell, int] = {}  # клетка -> до какого хода не заходить (столкновения)
+        self.ball_block: dict[Cell, int] = {}  # клетка частого шара -> до какого хода ЖЁСТКО исключать из allowed
         self._prev_mice: dict[str, Mouse] = {}
         self._checked_bags: dict[str, set[Cell]] = {}  # мышь -> мешки, на которых уже стояли и не взяли
         self._ignored_frontiers: dict[Cell, int] = {}  # клетка границы -> до какого хода игнорировать (анти-цикл)
@@ -84,6 +87,7 @@ class Strategy:
         self._turned_last: set[str] = set()  # мыши, стоявшие в повороте на прошлом ходу
         self._ball_block_hits: dict[Cell, tuple[int, int]] = {}  # клетка шара -> (сколько раз мешала, последний ход)
         self._sappers: dict[int, str] = {}  # номер колонны -> id текущего сапёра (гистерезис ротации)
+        self._sapper_seed: dict[int, Cell] = {}  # номер колонны -> прошлая ветка границы (бонус верности курсу)
         self._sheltered_last: set[str] = set()  # раненые/гружёные ведомые в укрытии на trodden
         self._stats_round: str | None = None
         self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
@@ -161,7 +165,9 @@ class Strategy:
             self._dead_cavities.clear()
             self._turned_last.clear()
             self._ball_block_hits.clear()
+            self.ball_block.clear()
             self._sappers.clear()
+            self._sapper_seed.clear()
             self._sheltered_last.clear()
         now = {m.id: m for m in w.mice}
         moves = {str(mv.get("mouseId")): mv for mv in arena.get("moves") or []}
@@ -400,21 +406,24 @@ class Strategy:
         usable_fr: list[Cell],
         reachable_exits: set[Cell],
         penalized_centers: list[Cell] | None = None,
+        prefer_center: Cell | None = None,
     ) -> list[tuple[float, Cell]]:
-        """Формируем seed-веса для multi_source_dijkstra с опциональным дисконтированием Бургарда."""
+        """Формируем seed-веса для multi_source_dijkstra с дисконтированием Бургарда и верностью ветке."""
         w = self.world
         seeds: list[tuple[float, Cell]] = []
         pen = penalized_centers or []
 
         def spread_pen(f: Cell) -> float:
-            if not pen:
-                return 0.0
             total = 0.0
             fx, fy = f
             for px, py in pen:
                 d = abs(fx - px) + abs(fy - py)
                 if d < SPREAD_RADIUS:
                     total += SPREAD_PENALTY * (1.0 - d / SPREAD_RADIUS)
+            if prefer_center is not None:
+                dc = abs(fx - prefer_center[0]) + abs(fy - prefer_center[1])
+                if dc < COMMIT_RADIUS:
+                    total -= COMMIT_BONUS * (1.0 - dc / COMMIT_RADIUS)
             return total
 
         if reachable_exits:
@@ -462,7 +471,9 @@ class Strategy:
         """Строим базовые глобальные поля потенциалов по всей известной карте."""
         w = self.world
         usable_fr = self._usable_frontiers(allowed, active_traps, exit_cell)
-        seeds = self._make_seeds(exit_cell, allowed, usable_fr, reachable_exits)
+        seeds = self._make_seeds(
+            exit_cell, allowed, usable_fr, reachable_exits, prefer_center=self._sapper_seed.get(0)
+        )
 
         q_healthy = {m.pos for m in w.mice if m.hp > LOW_HP} or {m.pos for m in w.mice}
         q_wounded = {m.pos for m in w.mice if m.hp <= LOW_HP}
@@ -577,11 +588,15 @@ class Strategy:
 
         for g_idx, grp in enumerate(pelotons):
             if g_idx == 0:
-                pel_seeds = self._make_seeds(exit_cell, allowed, usable_fr, reachable_exits)
                 pel_sapper_field = base_healthy
             else:
                 pel_seeds = self._make_seeds(
-                    exit_cell, allowed, usable_fr, reachable_exits, penalized_centers=taken_seeds
+                    exit_cell,
+                    allowed,
+                    usable_fr,
+                    reachable_exits,
+                    penalized_centers=taken_seeds,
+                    prefer_center=self._sapper_seed.get(g_idx),
                 )
                 pel_sapper_field = multi_source_dijkstra(
                     pel_seeds,
@@ -602,11 +617,13 @@ class Strategy:
             else:
                 out[sapper.id] = pel_sapper_field
 
-            # Запоминаем выбранную ветку сапёра для разведения второй колонны (финал 10 мышей).
+            # Запоминаем выбранную ветку сапёра (для бонуса верности курсу и разведения 2-й колонны).
             s_seed = out[sapper.id][2].get(sapper.pos)
-            if s_seed is not None and s_seed not in taken_set:
-                taken_set.add(s_seed)
-                taken_seeds.append(s_seed)
+            if s_seed is not None:
+                self._sapper_seed[g_idx] = s_seed
+                if s_seed not in taken_set:
+                    taken_set.add(s_seed)
+                    taken_seeds.append(s_seed)
 
             followers = [m for m in grp if m.id != sapper.id]
             for fm in followers:
@@ -757,7 +774,8 @@ class Strategy:
         active_traps = {c for c in w.traps if w.trap_active(c)}
         trap_all = set(w.traps)
         trodden = w.trodden - trap_all
-        temp_blocked = {c for c, until in self.temp_block.items() if until >= w.turn}
+        ball_blocked = {c for c, until in self.ball_block.items() if until >= w.turn}
+        temp_blocked = {c for c, until in self.temp_block.items() if until >= w.turn} | ball_blocked
         soft_danger = danger | temp_blocked
         enemy_zone = enemy_danger_zone(w)
 
@@ -766,17 +784,22 @@ class Strategy:
 
         exit_cell = w.guess_exit()
         exit_cells = w.exit_cells()
-        # В глобальном графе шары/временные коллизии не разрывают карту, а дают штраф ожидания (soft_danger),
-        # но в реальный шаг path этого хода мы на danger/temp_blocked никогда не наступаем!
+        # ЖЁСТКО исключаем ball_blocked (частые шары после MAX_BALL_WAIT) из allowed,
+        # чтобы отряд реально уходил в обход, а не пинг-понгил 25 ходов у одной линии шара (баг 18521 t=295..320)!
+        # Если исключение отрезает ВСЕ границы/выходы (единственный узкий проход), мягко откатываемся.
         def _build_allowed() -> tuple[set[Cell], set[Cell]]:
-            al = w.passable - w.walls - w.blocked - active_traps
+            base = w.passable - w.walls - w.blocked - active_traps
             if w.exit_zone_confirmed:
                 for ec in exit_cells:
                     if ec not in w.walls and ec not in w.blocked and ec not in active_traps:
-                        al.add(ec)
+                        base.add(ec)
             elif w.exit is not None and w.exit not in w.walls and w.exit not in active_traps:
-                al.add(w.exit)
-            al = self._reachable_allowed(al)
+                base.add(w.exit)
+            if ball_blocked:
+                al_no_ball = self._reachable_allowed(base - ball_blocked)
+                if (self._frontier & al_no_ball) or (exit_cells & al_no_ball):
+                    return al_no_ball, exit_cells & al_no_ball
+            al = self._reachable_allowed(base)
             return al, exit_cells & al
 
         # Предохранитель от запирания в своём спавне: если мышь в первые 25 ходов похода всё ещё у спавна,
@@ -1295,17 +1318,17 @@ class Strategy:
             cur = step
 
         # Анти-цикл для отскока с линии шара (кейс t=504..507 в 18520): если мышь снова и снова
-        # оказывается на danger и вынуждена отскакивать назад — блокируем эту линию на 10 ходов.
+        # оказывается на danger и вынуждена отскакивать назад — ЖЁСТКО блокируем эту линию в ball_block.
         if m.pos in danger:
             prev_cnt, prev_turn = self._ball_block_hits.get(m.pos, (0, -100))
             hits = (prev_cnt + 1) if (w.turn - prev_turn <= BALL_REROUTE_TTL) else 1
             self._ball_block_hits[m.pos] = (hits, w.turn)
             if hits >= MAX_BALL_WAIT:
                 until = w.turn + BALL_REROUTE_TTL
-                self.temp_block[m.pos] = until
+                self.ball_block[m.pos] = until
                 for nb in neighbors(m.pos):
                     if nb in danger:
-                        self.temp_block[nb] = until
+                        self.ball_block[nb] = until
 
         if blocked_by_ball and blocked_step is not None and blocked_step in danger and 0 < len(path) <= 2:
             prev_cnt, prev_turn = self._ball_block_hits.get(blocked_step, (0, -100))
@@ -1313,14 +1336,14 @@ class Strategy:
             self._ball_block_hits[blocked_step] = (hits, w.turn)
             if hits > MAX_BALL_WAIT:
                 until = w.turn + BALL_REROUTE_TTL
-                self.temp_block[blocked_step] = until
+                self.ball_block[blocked_step] = until
                 for nb in neighbors(blocked_step):
                     if nb in danger:
-                        self.temp_block[nb] = until
+                        self.ball_block[nb] = until
 
         # Если мы уже вплотную к линии шара и стоим в безопасности:
         # ждём не больше MAX_BALL_WAIT (2) раз на этой линии шара; если короткий шар держит проход
-        # постоянно (кейс y=103 в 18520) — временно блокируем клетку на 10 ходов и идём в обход!
+        # постоянно — ЖЁСТКО блокируем клетку в ball_block на BALL_REROUTE_TTL ходов и идём в обход!
         if blocked_by_ball and not path and m.pos not in danger and blocked_step is not None:
             prev_cnt, prev_turn = self._ball_block_hits.get(blocked_step, (0, -100))
             waits = (prev_cnt + 1) if (w.turn - prev_turn <= BALL_REROUTE_TTL) else 1
@@ -1328,12 +1351,12 @@ class Strategy:
             if waits <= MAX_BALL_WAIT:
                 face = VEC_TO_DIR.get((blocked_step[0] - m.pos[0], blocked_step[1] - m.pos[1]), m.facing)
                 return {"id": m.id, "facing": face}
-            # Превышен лимит ожидания: фиксируем блокировку прохода на 10 ходов, чтобы не качаться обратно!
+            # Превышен лимит ожидания: ЖЁСТКО исключаем проход из allowed на 16 ходов (анти-пинг-понг!).
             until = w.turn + BALL_REROUTE_TTL
-            self.temp_block[blocked_step] = until
+            self.ball_block[blocked_step] = until
             for nb in neighbors(blocked_step):
                 if nb in danger:
-                    self.temp_block[nb] = until
+                    self.ball_block[nb] = until
             hard_allowed = allowed - danger - temp_blocked - {blocked_step}
             seeds = self._make_seeds(
                 exit_cell,

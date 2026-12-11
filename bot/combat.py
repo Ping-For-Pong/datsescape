@@ -170,15 +170,53 @@ def _find_dash(
     return steps, need_boost, dmg
 
 
-def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, dict]:
-    """Активные одиночные и скоординированные атаки отряда.
+def _retaliation_risk(
+    w: World, m: Mouse, stop: Cell, target_id: str, target_dies: bool
+) -> int:
+    """Оценка максимального ответного урона по мыши m в точке приземления stop.
 
-    Приоритеты:
-      1. Одиночное гарантированное убийство (любого врага с монетами или при здоровом HP).
-      2. Координация 2–3 мышей на гарантированное убийство ЛЮБОГО врага рядом (в т.ч. без монет —
-         снимает угрозу, даёт +1 очко и мешок с экипировкой).
-      3. Контратака / бэкстаб (50 HP) по любому врагу без брони рядом или добивание раненого
-         (30 HP по врагу с HP ≤ 55 / с ≥2 монет), если наша мышь здорова и не везёт полный карман.
+    Учитывает всех врагов рядом с готовым рывком (dashCooldown == 0 — ударят в ЭТОМ же ходу
+    или dashCooldown == 1 — ударят сразу на следующем), направление головы m.facing (при рывке
+    она не поворачивается!) и броню m.has_armor.
+    """
+    if m.immunity_turns > 0 or not w.enemies:
+        return 0
+    threats: list[str] = []
+    sx, sy = stop
+    for e in w.enemies:
+        eid = str(e.get("id"))
+        if target_dies and eid == target_id:
+            continue
+        cd = int(e.get("dashCooldown", 0) or 0)
+        if cd > 1 or e.get("position") is None:
+            continue
+        ef = str(e.get("facing", ""))
+        ed = DIRS.get(ef)
+        if ed is None:
+            continue
+        ep = cell(e["position"])
+        # Если враг выживет и у него cd == 0 (или cd == 1 на следующем ходу), оцениваем угрозу до stop.
+        rng = 8 + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
+        dist_m = abs(sx - ep[0]) + abs(sy - ep[1])
+        if dist_m > rng + 1:
+            continue
+        # Для удара в ЭТОМ ходу (cd == 0) враг должен смотреть в нашу полуплоскость;
+        # на следующем ходу (cd == 1) он может повернуться, но берём консервативно только близких (<=5).
+        if cd == 0 and not _in_fov_halfplane(ep, ef, stop):
+            continue
+        if cd == 1 and dist_m > 5:
+            continue
+        threats.append(ef)
+    return _total_damage(threats, m.facing, m.has_armor)
+
+
+def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, dict]:
+    """Активные одиночные и скоординированные атаки с оценкой риска и выгодности (EV).
+
+    Учитывает:
+      * направление удара (20 / 30 / 50), броню цели и возможный хил цели сыром в фазе 3 (+50 HP);
+      * риск ответного урона в клетке приземления stop от самой цели и соседних врагов;
+      * ценность цели (монеты, снятие угрозы) vs сохранность нашего HP/монет.
     """
     if not COMBAT_ENABLED or not w.enemies:
         return {}
@@ -196,10 +234,14 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
     for e in targets:
         if int(e.get("immunityTurns", 0) or 0) > 0 or e.get("position") is None:
             continue
+        eid = str(e["id"])
         ep = cell(e["position"])
         e_hp = float(e.get("hp", 100))
         e_coins = _enemy_coins(e)
+        e_cheese = _enemy_cheese(e)
         e_armor = _eq_has(e, "armor")
+        # В фазе 3 (до ударов!) раненый враг с сыром может отлечиться +50 HP.
+        eff_hp = min(100.0, e_hp + 50.0) if (e_cheese > 0 and e_hp <= 75) else e_hp
 
         # Ищем всех наших мышей, способных ударить этого врага сейчас.
         options: list[tuple[Mouse, list[Cell], bool, int]] = []
@@ -223,25 +265,29 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
             continue
         options.sort(key=lambda o: (-o[3], o[2], len(o[1])))
 
-        # 1. Одиночное гарантированное убийство.
+        # 1. Одиночное гарантированное убийство (с учётом возможного хила врага и риска в точке stop).
         if not e_armor:
             for m, steps, need_boost, dmg in options:
-                if dmg >= e_hp and (e_coins >= 1 or (m.coins <= 3 and m.hp >= 50)):
+                stop = steps[-1] if steps else m.pos
+                if dmg >= eff_hp and (e_coins >= 1 or (m.coins <= 3 and m.hp >= 50)):
+                    risk = _retaliation_risk(w, m, stop, eid, target_dies=True)
+                    if risk >= m.hp and not (e_coins >= 3 and m.coins == 0):
+                        continue  # не прыгаем в смертельную засаду других врагов
                     cmd: dict[str, Any] = {
                         "id": m.id,
-                        "target": str(e["id"]),
+                        "target": eid,
                         "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
                     }
                     if need_boost:
                         cmd["boost"] = True
                     cmds[m.id] = cmd
                     used_mice.add(m.id)
-                    used_stops.add(steps[-1] if steps else m.pos)
+                    used_stops.add(stop)
                     break
-            if any(c.get("target") == str(e["id"]) for c in cmds.values()):
+            if any(c.get("target") == eid for c in cmds.values()):
                 continue
 
-        # 2. Координация 2–3 мышей на убийство ЛЮБОГО врага рядом (особенно эффективно при движении парами).
+        # 2. Координация 2–3 мышей на гарантированное убийство (в т.ч. пробивая броню/сыр).
         if len(options) >= 2:
             chosen: list[tuple[Mouse, list[Cell], bool, int]] = []
             stops_local: set[Cell] = set()
@@ -254,19 +300,22 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
                 stop = steps[-1] if steps else m.pos
                 if stop in stops_local:
                     continue
+                risk = _retaliation_risk(w, m, stop, eid, target_dies=True)
+                if risk >= m.hp and not (e_coins >= 3 and m.coins == 0):
+                    continue
                 chosen.append(opt)
                 stops_local.add(stop)
                 if armor_left:
                     armor_left = False  # первый удар сбивает броню
                 else:
                     total_dmg += dmg
-                if total_dmg >= e_hp:
+                if total_dmg >= eff_hp:
                     break
-            if total_dmg >= e_hp and chosen:
+            if total_dmg >= eff_hp and chosen:
                 for m, steps, need_boost, _ in chosen:
                     cmd = {
                         "id": m.id,
-                        "target": str(e["id"]),
+                        "target": eid,
                         "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
                     }
                     if need_boost:
@@ -276,29 +325,34 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> dict[str, di
                     used_stops.add(steps[-1] if steps else m.pos)
                 continue
 
-        # 3. Агрессивный бэкстаб (50 HP) по любому врагу без брони рядом
-        #    или удар сбоку (30 HP) по раненому (≤55 HP) / гружёному (≥2 монет) врагу.
+        # 3. Несмертельный размен — ТОЛЬКО строго выгодный по EV (безопасная точка stop, низкий ответный риск!).
         if not e_armor:
             for m, steps, need_boost, dmg in options:
-                if need_boost or m.hp < 60 or m.coins > 2:
+                if need_boost or m.hp < 75 or m.coins > 2:
                     continue
-                if dmg >= 50 and len(steps) <= 7:
+                stop = steps[-1] if steps else m.pos
+                risk = _retaliation_risk(w, m, stop, eid, target_dies=False)
+                if risk >= m.hp or risk > 20:
+                    continue  # не отдаём 30–50 HP ради несмертельного тычка
+                # По пустому врагу (0 монет) — только абсолютно бесплатный удар (risk == 0);
+                # по гружёному (≥1 монета) допускаем до 20 ответного урона.
+                if dmg >= 50 and len(steps) <= 7 and (risk == 0 or (e_coins >= 1 and eff_hp <= 60)):
                     cmds[m.id] = {
                         "id": m.id,
-                        "target": str(e["id"]),
+                        "target": eid,
                         "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
                     }
                     used_mice.add(m.id)
-                    used_stops.add(steps[-1] if steps else m.pos)
+                    used_stops.add(stop)
                     break
-                if dmg >= 30 and len(steps) <= 5 and (e_hp <= 55 or e_coins >= 2):
+                if dmg >= 30 and len(steps) <= 5 and risk == 0 and (eff_hp <= 55 or e_coins >= 2):
                     cmds[m.id] = {
                         "id": m.id,
-                        "target": str(e["id"]),
+                        "target": eid,
                         "path": [list(c) for c in steps] + [[ep[0], ep[1]]],
                     }
                     used_mice.add(m.id)
-                    used_stops.add(steps[-1] if steps else m.pos)
+                    used_stops.add(stop)
                     break
 
     return cmds
