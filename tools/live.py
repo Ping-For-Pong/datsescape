@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import math
 import sys
 import time
 from pathlib import Path
 
-from bot.geometry import boundary_circle
+from bot.world import World
 
 RECORDS = Path("records")
 
@@ -61,8 +62,7 @@ def summarize(path: Path) -> str:
             history[mid].append(tuple(m["position"]))
         prev = cur
     a = arenas[-1]
-    circle = boundary_circle(known)
-    center = (circle[0], circle[1]) if circle else _rough_center(known)
+    center = _bot_center(arenas) or _rough_center(known)
     mice = a.get("mice") or []
     parts = []
     for m in mice:
@@ -73,6 +73,19 @@ def summarize(path: Path) -> str:
     return (f"ход {a.get('turnNo')} | мышей {len(mice)}: " + ", ".join(parts)
             + f" | сдано {delivered} монет ({evac} эвак.) | потеряно {lost} | гибели {dict(deaths)}"
             + (f" | центр≈({center[0]:.0f},{center[1]:.0f})" if center else ""))
+
+
+def _bot_center(arenas: list[dict]) -> tuple[float, float] | None:
+    """Центр так же, как его видит бот (круг по стене, запомненный; иначе по точкам спавна)."""
+    from bot.expedition import Expedition
+    w = World()
+    e = Expedition()
+    logging.getLogger("bot.expedition").setLevel(logging.WARNING)
+    for a in arenas:
+        w.update(a)
+        e.update(w, {}, 900)
+        w.guess_exit()
+    return w.guess_exit()
 
 
 def _rough_center(known: set[tuple[int, int]]) -> tuple[float, float] | None:
