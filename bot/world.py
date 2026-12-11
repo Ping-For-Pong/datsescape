@@ -351,8 +351,12 @@ class World:
                 pos, d = self._roll(g["pos"], g["dir"], BALL_SPEED * dt)
             if any(abs(pos[0] - s_[0]) + abs(pos[1] - s_[1]) <= 2 * BALL_SPEED for s_, _ in seen):
                 continue  # это тот же шар, что виден сейчас
-            if not uncertain and pos in visible_cells:
-                continue  # должны были увидеть — значит, модель ошиблась, забываем
+            if pos in visible_cells:
+                if uncertain or (self.turn - g["since"]) >= 3:
+                    continue  # долго не видим на расчётной линии — забываем
+                # На 1-й ход несовпадения не удаляем сразу (шар мог отскочить — кейс 1ea750 t=808):
+                # помечаем неопределённым, чтобы 1–2 хода прикрывать обе стороны коридора.
+                uncertain = True
             if self.turn - g["since"] > GHOST_BALL_TTL:
                 continue
             ghosts.append({

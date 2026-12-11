@@ -754,6 +754,71 @@ def test_disconnected_wounded_follower_does_not_oscillate_after_teleport():
     assert "m0" not in st._sheltered_last
 
 
+def test_heal_at_75_prevents_ball_oneshot():
+    """Регрессия 18519 (t=596, 812, 844): мышь с 75 HP и сыром сразу лечится до 100 HP,
+    чтобы не умереть с одного удара шара (−75 HP)."""
+    arena = {**ARENA, "mice": [{"id": "a", "position": [10, 7], "hp": 75, "pocket": {"coins": 5, "cheese": 2}}]}
+    assert Strategy().decide(arena)[0] == {"id": "a", "heal": 1}
+
+
+def test_sheltered_mouse_flees_enemy_zone_along_trodden():
+    """Регрессия 18520 (t=98..133): раненая мышь (50 HP) в эскорте не крутит facing на месте,
+    когда рядом враг с готовым рывком, а отходит по trodden из enemy_zone."""
+    cells = [[x, 5] for x in range(0, 20)]
+    walls = [[x, 4] for x in range(0, 20)] + [[x, 6] for x in range(0, 20)]
+    arena = {
+        "roundId": "flee_e",
+        "turnNo": 20,
+        "size": [400, 400],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "wounded", "position": [10, 5], "speed": 5, "hp": 50, "facing": "right",
+             "immunityTurns": 0, "dashCooldown": 3, "pocket": {"coins": 1, "cheese": 0}, "equipment": {}},
+            {"id": "sapper", "position": [14, 5], "speed": 5, "hp": 100, "facing": "right",
+             "immunityTurns": 0, "dashCooldown": 3, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [11, 5], "hp": 100, "speed": 5, "facing": "left",
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["wounded"]},
+        ],
+    }
+    st = Strategy()
+    st.world.round_id = "flee_e"
+    for x in range(0, 15):
+        st.world.trodden.add((x, 5))
+    cmds = {c["id"]: c for c in st.decide(arena)}
+    # Раненая должна уйти влево по trodden от врага (x < 10), а не стоять в [10, 5]!
+    assert "path" in cmds["wounded"] and cmds["wounded"]["path"][-1][0] < 10
+
+
+def test_loaded_belt_mouse_with_four_coins_sheltered_in_escort():
+    """Регрессия 4b0cbf (18519 t=844): мышь с поясом (ёмкость 7) и ≥4 монетами
+    уходит в защищённый эскорт позади пустого здорового сапёра."""
+    cells = [[x, 0] for x in range(0, 25)]
+    walls = [[x, -1] for x in range(0, 25)] + [[x, 1] for x in range(0, 25)] + [[-1, 0]]
+    arena = {
+        "roundId": "belt4",
+        "turnNo": 10,
+        "size": [200, 200],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "rich", "position": [10, 0], "speed": 5, "hp": 100, "facing": "right",
+             "pocket": {"coins": 5, "cheese": 2}, "equipment": {"belt": True}},
+            {"id": "scout", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right",
+             "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+        ],
+    }
+    st = Strategy()
+    st.world.round_id = "belt4"
+    for x in range(0, 15):
+        st.world.trodden.add((x, 0))
+    st.decide(arena)
+    assert st._sappers[0] == "scout"
+    assert "rich" in st._sheltered_last
+
+
 def test_dead_cavity_not_permanently_cached_across_temp_blocked():
     """Полость, временно отрезанная пометкой входа в спавн (w.blocked), не должна
     пожизненно кэшироваться в _dead_cavities после снятия блокировки."""

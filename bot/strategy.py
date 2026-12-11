@@ -28,8 +28,10 @@ from .world import DIRS, Cell, Mouse, World, neighbors
 log = logging.getLogger("bot.strategy")
 
 ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
-HEAL_BELOW = 60  # лечимся заранее: с 50 HP любой люк (−50%) убивает
+HEAL_BELOW = 75  # лечимся даже с 75 HP: любой шар (−75 HP) иначе убивает мгновенно с сыром в кармане!
 LOW_HP = 50  # с таким HP и меньше мышь строго предпочитает проверенные клетки
+SHELTER_COINS = 4  # с ≥4 монет (даже в поясе на 7) мышь бережём в эскорте позади сапёра
+BALL_REROUTE_TTL = 10  # на сколько ходов блокировать запертый коротким шаром проход (анти-цикл)
 RISK_COST = 6.0  # цена непроверенной клетки для одиночной раненой мыши (проверенная = 1)
 FRESH_COST = 1.8  # цена непроверенной клетки для сапёра-первопроходца
 FOLLOWER_FRESH_COST = 12.0  # здоровые ведомые идут строго по trodden-следу сапёра
@@ -80,7 +82,7 @@ class Strategy:
         self._ignored_frontiers: dict[Cell, int] = {}  # клетка границы -> до какого хода игнорировать (анти-цикл)
         self._dead_cavities: set[Cell] = set()  # замкнутые неизвестные полости <25 клеток (никогда не станут больше)
         self._turned_last: set[str] = set()  # мыши, стоявшие в повороте на прошлом ходу
-        self._ball_waits: dict[str, tuple[Cell, int]] = {}  # мышь -> (позиция, сколько ходов подряд ждёт шар)
+        self._ball_block_hits: dict[Cell, tuple[int, int]] = {}  # клетка шара -> (сколько раз мешала, последний ход)
         self._sappers: dict[int, str] = {}  # номер колонны -> id текущего сапёра (гистерезис ротации)
         self._sheltered_last: set[str] = set()  # раненые/гружёные ведомые в укрытии на trodden
         self._stats_round: str | None = None
@@ -158,7 +160,7 @@ class Strategy:
             self._ignored_frontiers.clear()
             self._dead_cavities.clear()
             self._turned_last.clear()
-            self._ball_waits.clear()
+            self._ball_block_hits.clear()
             self._sappers.clear()
             self._sheltered_last.clear()
         now = {m.id: m for m in w.mice}
@@ -504,9 +506,9 @@ class Strategy:
 
         def score(m: Mouse) -> tuple[int, int, float]:
             can_tank_trap = 1 if (m.hp > LOW_HP or m.cheese > 0 or m.has_cap) else 0
-            not_full = 1 if m.coins < m.coin_capacity else 0
+            not_loaded = 1 if (m.coins < m.coin_capacity and m.coins < SHELTER_COINS) else 0
             dist_front = pot.get(m.pos, 9999.0)
-            keep_bonus = 25.0 if (m.id == prev_id and can_tank_trap and not_full) else 0.0
+            keep_bonus = 25.0 if (m.id == prev_id and can_tank_trap and not_loaded) else 0.0
             val = (
                 -m.coins * 35.0
                 + m.hp * 0.6
@@ -515,7 +517,7 @@ class Strategy:
                 - dist_front * 0.8
                 + keep_bonus
             )
-            return (can_tank_trap, not_full, val)
+            return (can_tank_trap, not_loaded, val)
 
         best = max(grp, key=score)
         self._sappers[g_idx] = best.id
@@ -529,6 +531,7 @@ class Strategy:
         trap_all: set[Cell],
         usable_fr: list[Cell],
         soft_danger: set[Cell],
+        enemy_zone: set[Cell],
         reachable_exits: set[Cell],
         base_healthy: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]],
         base_wounded: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
@@ -613,7 +616,7 @@ class Strategy:
                 fm
                 for fm in followers
                 if (fm.hp <= LOW_HP and fm.cheese == 0)
-                or (fm.coins >= fm.coin_capacity and sapper_healthy)
+                or (sapper_healthy and (fm.coins >= fm.coin_capacity or fm.coins >= SHELTER_COINS))
             ]
             healthy_fol = [fm for fm in followers if fm not in sheltered_fol]
 
@@ -632,31 +635,42 @@ class Strategy:
                 for fm in healthy_fol:
                     out[fm.id] = fol_field
 
-            # Раненые (≤50 HP, 0 сыра) и полные монет (5/5) держатся в безопасном эскорте на trodden за сапёром!
+            # Раненые (≤50 HP, 0 сыра) и гружёные (≥4 монет) держатся в безопасном эскорте на trodden!
             if sheltered_fol:
                 sx, sy = sapper.pos
+                enemy_cells = {
+                    (int(e["position"][0]), int(e["position"][1]))
+                    for e in w.enemies
+                    if e.get("position") is not None
+                }
+                escort_allowed = allowed - enemy_cells
                 escort_seeds: list[tuple[float, Cell]] = []
+                max_escort_d = ESCORT_MAX_DIST + 6 if enemy_zone else ESCORT_MAX_DIST
                 for c in trodden_allowed:
+                    if c in enemy_cells:
+                        continue
                     d = abs(c[0] - sx) + abs(c[1] - sy)
-                    if ESCORT_MIN_DIST <= d <= ESCORT_MAX_DIST:
-                        # Предпочитаем держаться в ~4 клетках позади сапёра, не мешая ему в 1-клеточном проходе.
-                        escort_seeds.append((abs(d - 4) * 1.5 + d * 0.2, c))
+                    if ESCORT_MIN_DIST <= d <= max_escort_d:
+                        # Предпочитаем ~4 клетки позади сапёра и строго ВНЕ зоны рывка врага!
+                        en_pen = 200.0 if c in enemy_zone else 0.0
+                        escort_seeds.append((abs(d - 4) * 1.5 + d * 0.2 + en_pen, c))
                 if not escort_seeds:
-                    if trodden_allowed:
-                        nearest_tr = min(trodden_allowed, key=lambda c: abs(c[0] - sx) + abs(c[1] - sy))
+                    safe_tr = [c for c in trodden_allowed if c not in enemy_cells]
+                    if safe_tr:
+                        nearest_tr = min(safe_tr, key=lambda c: abs(c[0] - sx) + abs(c[1] - sy))
                         escort_seeds.append((0.0, nearest_tr))
-                    elif sapper.pos in allowed:
+                    elif sapper.pos in escort_allowed:
                         escort_seeds.append((0.0, sapper.pos))
                 if escort_seeds:
                     escort_field = multi_source_dijkstra(
                         escort_seeds,
-                        allowed,
+                        escort_allowed,
                         trodden,
                         trap_all,
                         fresh_cost=WOUNDED_FRESH_COST,
                         trap_cost=TRAP_COOLDOWN_COST,
                         query_cells={fm.pos for fm in sheltered_fol},
-                        soft_danger=soft_danger,
+                        soft_danger=soft_danger | enemy_zone,
                     )
                     for fm in sheltered_fol:
                         if fm.pos in escort_field[0]:
@@ -805,12 +819,15 @@ class Strategy:
             trap_all,
             usable_fr,
             soft_danger,
+            enemy_zone,
             reachable_exits,
             healthy_field,
             wounded_field,
         )
         self._sheltered_last = sheltered_ids
-        self._ball_waits = {k: v for k, v in self._ball_waits.items() if k in alive}
+        self._ball_block_hits = {
+            k: v for k, v in self._ball_block_hits.items() if w.turn - v[1] <= BALL_REROUTE_TTL + 4
+        }
 
         runner = self.ring.pick(w) if self.mode == "ring" else None
         self.want_recall = bool(self.expedition.recall_now and runner is None)
@@ -874,7 +891,6 @@ class Strategy:
             if cmd:
                 if cmd.get("path"):
                     self._ends.add(tuple(cmd["path"][-1]))
-                    self._ball_waits.pop(m.id, None)
                 else:
                     self._ends.add(m.pos)
                 commands.append(cmd)
@@ -1025,10 +1041,26 @@ class Strategy:
             if cmd is not None:
                 return cmd
 
-        # 3б. Если раненый/гружёный ведомый уже стоит на безопасной trodden-клетке вблизи сапёра —
-        # НЕ проваливаемся в шаги по неизвестности! Поворачиваемся вбок/назад, прикрывая тыл обзором 360°.
+        # 3б. Если раненый/гружёный ведомый уже стоит вблизи сапёра:
+        #   - если оказался в зоне рывка врага (enemy_zone) — НЕМЕДЛЕННО отступаем по trodden из опасной зоны!
+        #   - иначе НЕ проваливаемся в шаги по неизвестности: поворачиваемся вбок/назад, прикрывая тыл 360°.
         near_sapper = sapper_pos is not None and manhattan(m.pos, sapper_pos) <= ESCORT_MAX_DIST + 4
         if is_sheltered and near_sapper and not reachable_exits and m.pos not in danger and m.pos not in active_traps:
+            if m.pos in enemy_zone:
+                safe_retreats = [
+                    c
+                    for c in local_tree
+                    if c != m.pos
+                    and c in trodden
+                    and c not in enemy_zone
+                    and c not in danger
+                    and c not in self._ends
+                ]
+                if safe_retreats:
+                    target = min(safe_retreats, key=local_dist.__getitem__)
+                    cmd = self._go_from_tree(m, local_tree, target, claimed)
+                    if cmd is not None:
+                        return cmd
             from .world import VEC_TO_DIR
 
             if sapper_pos is not None:
@@ -1239,17 +1271,22 @@ class Strategy:
             cur = step
 
         # Если мы уже вплотную к линии шара и стоим в безопасности:
-        # ждём не больше MAX_BALL_WAIT (2) ходов подряд; если шар в коротком коридоре и держит
-        # проход постоянно (кейс d40d18 в 18516) — пересчитываем маршрут в обход danger!
+        # ждём не больше MAX_BALL_WAIT (2) раз на этой линии шара; если короткий шар держит проход
+        # постоянно (кейс y=103 в 18520) — временно блокируем клетку на 10 ходов и идём в обход!
         if blocked_by_ball and not path and m.pos not in danger and blocked_step is not None:
-            prev_w = self._ball_waits.get(m.id)
-            waits = (prev_w[1] + 1) if (prev_w and prev_w[0] == m.pos) else 1
-            self._ball_waits[m.id] = (m.pos, waits)
+            prev_cnt, prev_turn = self._ball_block_hits.get(blocked_step, (0, -100))
+            waits = (prev_cnt + 1) if (w.turn - prev_turn <= BALL_REROUTE_TTL) else 1
+            self._ball_block_hits[blocked_step] = (waits, w.turn)
             if waits <= MAX_BALL_WAIT:
                 face = VEC_TO_DIR.get((blocked_step[0] - m.pos[0], blocked_step[1] - m.pos[1]), m.facing)
                 return {"id": m.id, "facing": face}
-            # Превышен лимит ожидания: строим обходной маршрут с жёстким запретом danger.
-            hard_allowed = allowed - danger - temp_blocked
+            # Превышен лимит ожидания: фиксируем блокировку прохода на 10 ходов, чтобы не качаться обратно!
+            until = w.turn + BALL_REROUTE_TTL
+            self.temp_block[blocked_step] = until
+            for nb in neighbors(blocked_step):
+                if nb in danger:
+                    self.temp_block[nb] = until
+            hard_allowed = allowed - danger - temp_blocked - {blocked_step}
             seeds = self._make_seeds(
                 exit_cell,
                 hard_allowed,
@@ -1272,7 +1309,6 @@ class Strategy:
                     alt_seen.add(st_nb)
                     ac = st_nb
                 if alt_path:
-                    self._ball_waits.pop(m.id, None)
                     self.targets[m.id] = (src2.get(m.pos, ac), w.turn)
                     return self._finalize_path(m, alt_path, claimed)
             return None
