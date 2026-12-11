@@ -24,6 +24,7 @@ VEC_TO_DIR = {v: k for k, v in DIRS.items()}
 # По реплею тестового раунда шар проходит ~6 клеток за ход (в документации 4). Плюс запас.
 BALL_SPEED = int(os.environ.get("DATS_BALL_SPEED", "6"))
 BALL_MARGIN = 2
+GHOST_BALL_TTL = 60  # сколько ходов помнить шар, которого не видим
 HATCH_TELEPORT_COOLDOWN = 6  # ловушка снова активна на ходу N + 6
 
 
@@ -94,6 +95,7 @@ class World:
     _circle: tuple[float, float, float] | None = None
     _circle_turn: int = -100
     trodden: set[Cell] = field(default_factory=set)  # клетки, где кто-то прошёл без срабатывания ловушки
+    ghost_balls: list[dict[str, Any]] = field(default_factory=list)  # шары вне обзора (просчитанные)
     blocked: set[Cell] = field(default_factory=set)  # входы в спавны (сервер обрезает путь с reason=spawn)
     exit: Cell | None = None
     mice: list[Mouse] = field(default_factory=list)
@@ -137,6 +139,7 @@ class World:
             if pos is not None and ev.get("type") in ("hatch", "teleport"):
                 self.mark_trap(cell(pos), self.turn - 1)
         self.balls = list(arena.get("traps") or [])
+        self._update_ghost_balls(arena)
 
         for key in ("exit", "center", "exitPosition"):
             if arena.get(key):
@@ -173,39 +176,66 @@ class World:
         known = self.passable | self.walls
         return {c for c in self.passable if any(n not in known for n in neighbors(c))}
 
-    def ball_danger(self, horizon: int = 1) -> set[Cell]:
-        """Клетки, через которые прокатится шар за `horizon` ходов.
-
-        Формат с сервера: {"position": [x, y], "type": "ball", "facing": "down", "active": true}.
-        Шар катится по facing 4 клетки за ход и отскакивает от стены. Неизвестные клетки
-        считаем проходимыми для шара (осторожнее). Плюс клетка шара и соседи — на случай
-        неточностей модели. TODO(#8): уточнить отскок по реплеям.
-        """
-        danger: set[Cell] = set()
-        for b in self.balls:
-            if not isinstance(b, dict) or b.get("position") is None:
-                continue
-            if b.get("type", "ball") != "ball" or b.get("active") is False:
-                continue
-            pos = cell(b["position"])
-            danger.add(pos)
-            danger.update(neighbors(pos))
-            d = DIRS.get(str(b.get("facing", "")))
-            if d is None:
-                for dx, dy in DIRS.values():
-                    for k in range(1, BALL_SPEED * horizon + BALL_MARGIN + 1):
-                        danger.add((pos[0] + dx * k, pos[1] + dy * k))
-                continue
-            x, y = pos
-            for _ in range(BALL_SPEED * horizon + BALL_MARGIN):
+    # --- шары ---
+    def _roll(self, pos: Cell, d: Cell, steps: int, out: set[Cell] | None = None) -> tuple[Cell, Cell]:
+        """Прокатить шар на steps клеток с отскоком от известных стен. Возвращает (позиция, направление)."""
+        x, y = pos
+        for _ in range(steps):
+            nxt = (x + d[0], y + d[1])
+            if nxt in self.walls:
+                d = (-d[0], -d[1])
                 nxt = (x + d[0], y + d[1])
                 if nxt in self.walls:
-                    d = (-d[0], -d[1])
-                    nxt = (x + d[0], y + d[1])
-                    if nxt in self.walls:
-                        break
-                x, y = nxt
-                danger.add(nxt)
+                    break
+            x, y = nxt
+            if out is not None:
+                out.add(nxt)
+        return (x, y), d
+
+    def _update_ghost_balls(self, arena: dict[str, Any]) -> None:
+        """Шар вне обзора не пропадает: он катится 6 клеток за ход от стены до стены (по реплеям).
+        Запоминаем каждый увиденный шар и двигаем его сами, пока снова не увидим или не убедимся,
+        что его там нет."""
+        visible_cells = {cell(c) for c in arena.get("cells") or []}
+        seen = []
+        for b in self.balls:
+            if isinstance(b, dict) and b.get("position") is not None and b.get("type", "ball") == "ball":
+                d = DIRS.get(str(b.get("facing", "")))
+                if d is not None:
+                    seen.append((cell(b["position"]), d))
+        ghosts = []
+        for g in self.ghost_balls:
+            pos, d = self._roll(g["pos"], g["dir"], BALL_SPEED * max(1, self.turn - g["turn"]))
+            if any(abs(pos[0] - s_[0]) + abs(pos[1] - s_[1]) <= 2 * BALL_SPEED for s_, _ in seen):
+                continue  # это тот же шар, что виден сейчас
+            if pos in visible_cells:
+                continue  # должны были увидеть — значит, модель ошиблась, забываем
+            if self.turn - g["since"] > GHOST_BALL_TTL:
+                continue
+            ghosts.append({"pos": pos, "dir": d, "turn": self.turn, "since": g["since"]})
+        for pos, d in seen:
+            ghosts.append({"pos": pos, "dir": d, "turn": self.turn, "since": self.turn, "visible": True})
+        self.ghost_balls = ghosts
+
+    def ball_danger(self, horizon: int = 1) -> set[Cell]:
+        """Клетки, через которые прокатится шар за `horizon` ходов: видимые шары и просчитанные
+        шары вне обзора. Шар катится 6 клеток за ход (DATS_BALL_SPEED) с отскоком от стен, в том
+        числе с active=false. Плюс клетка шара, соседи и запас на неточность модели.
+        """
+        danger: set[Cell] = set()
+        for g in self.ghost_balls:
+            pos = g["pos"]
+            danger.add(pos)
+            danger.update(neighbors(pos))
+            margin = BALL_MARGIN if g.get("visible") else BALL_MARGIN + 2
+            self._roll(pos, g["dir"], BALL_SPEED * horizon + margin, danger)
+        # Шары без направления (на всякий случай): крест вокруг.
+        for b in self.balls:
+            if isinstance(b, dict) and b.get("position") is not None and str(b.get("facing", "")) not in DIRS:
+                pos = cell(b["position"])
+                for dx, dy in DIRS.values():
+                    for k in range(0, BALL_SPEED * horizon + BALL_MARGIN + 1):
+                        danger.add((pos[0] + dx * k, pos[1] + dy * k))
         return danger
 
     def guess_exit(self) -> Cell | None:

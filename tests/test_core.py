@@ -289,3 +289,14 @@ def test_wounded_mouse_prefers_trodden_cells():
 def test_heal_at_60():
     arena = {**ARENA, "mice": [{"id": "a", "position": [10, 7], "hp": 60, "pocket": {"cheese": 1}}]}
     assert Strategy().decide(arena)[0] == {"id": "a", "heal": 1}
+
+
+def test_ball_out_of_view_is_tracked():
+    w = World()
+    corridor = [[x, 0] for x in range(0, 30)]
+    w.update({"roundId": "g", "turnNo": 1, "cells": corridor, "walls": [[-1, 0], [30, 0]],
+              "traps": [{"position": [2, 0], "type": "ball", "facing": "right", "active": False}]})
+    # Шар ушёл из обзора (видим только клетки 0..5) — но он катится дальше на 6 клеток за ход.
+    w.update({"roundId": "g", "turnNo": 2, "cells": [[x, 0] for x in range(0, 6)], "walls": [], "traps": []})
+    d = w.ball_danger()
+    assert (8, 0) in d and (14, 0) in d
