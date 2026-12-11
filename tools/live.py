@@ -50,9 +50,9 @@ def summarize(path: Path) -> str:
             coins = (m.get("pocket") or {}).get("coins", 0)
             if x.get("reason") == "recalled":
                 deaths["отзыв"] += 1
-            elif x.get("alive") is False or x.get("reason") == "dead" or (not x and m.get("hp", 100) <= 10):
+            elif x.get("alive") is False or x.get("reason") == "dead" or not x:
                 cause = "шар" if mid in balls else {"trap": "люк", "spawn": "спавн", "collision": "спавн/столкн."}.get(
-                    x.get("reason"), "удар/др.")
+                    x.get("reason"), "бой/удар")
                 deaths[cause] += 1
                 lost += coins
             else:

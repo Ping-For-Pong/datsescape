@@ -597,3 +597,143 @@ def test_dead_cavity_not_permanently_cached_across_temp_blocked():
     st.decide(arena)
     # Пока (12, 5) заблокирована, (11, 5) не должна навсегда попасть в _dead_cavities!
     assert (11, 5) not in st._dead_cavities
+
+
+def test_world_parses_size_and_5x5_exit_zone():
+    w = World()
+    w.update({"roundId": "sz", "turnNo": 1, "size": [823, 823], "cells": [[50, 411]], "walls": [], "mice": []})
+    assert w.guess_exit() == (411, 411)
+    ez = w.exit_cells()
+    assert len(ez) == 25 and (409, 409) in ez and (413, 413) in ez
+    # Если живая мышь оказалась на клетке неподтверждённой зоны — эта клетка не эвакуирует, исключаем её.
+    w.update({
+        "roundId": "sz", "turnNo": 2, "size": [823, 823], "cells": [[409, 409]], "walls": [],
+        "mice": [{"id": "m1", "position": [409, 409], "speed": 5, "hp": 100, "pocket": {}}],
+    })
+    assert (409, 409) not in w.exit_cells() and len(w.exit_cells()) == 24
+
+
+def test_world_parses_explicit_exit_cells_from_api():
+    w = World()
+    zone = [[410, 410], [411, 410], [410, 411], [411, 411]]
+    w.update({"roundId": "api_ez", "turnNo": 1, "size": [823, 823], "exitCells": zone, "cells": zone, "mice": []})
+    assert w.exit_zone_confirmed
+    assert w.exit_cells() == {(410, 410), (411, 410), (410, 411), (411, 411)}
+
+
+def test_multiple_mice_evacuate_simultaneously_on_5x5_zone():
+    """Три мыши с монетами у входа в центральную зону 5×5 должны в ОДИН ход закончить
+    движение на трёх РАЗНЫХ клетках внутри 5×5 (без коллизии конечной клетки)."""
+    cells = [[x, y] for x in range(405, 414) for y in range(409, 414)]
+    arena = {
+        "roundId": "evac5",
+        "turnNo": 200,
+        "size": [823, 823],
+        "cells": cells,
+        "walls": [],
+        "mice": [
+            {"id": "m1", "position": [406, 411], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 5}},
+            {"id": "m2", "position": [406, 410], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 4}},
+            {"id": "m3", "position": [406, 412], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 3}},
+        ],
+    }
+    st = Strategy()
+    cmds = st.decide(arena)
+    zone = st.world.exit_cells()
+    ends = [tuple(c["path"][-1]) for c in cmds if c.get("path")]
+    assert len(ends) == 3 and len(set(ends)) == 3
+    assert all(e in zone for e in ends)
+
+
+def test_teleport_steps_zero_marks_prev_pos_as_trap():
+    """При reason='teleport' и steps=0 телепорт сработал под мышью в фазе 1 ДО движения:
+    запоминаем её прошлую позицию, а не клетку приземления из moves[].position."""
+    st = Strategy()
+    a1 = {
+        "roundId": "tp0", "turnNo": 10, "cells": [[x, 5] for x in range(8, 16)], "walls": [],
+        "mice": [{"id": "m1", "position": [10, 5], "speed": 5, "hp": 100, "pocket": {}}],
+    }
+    st.decide(a1)
+    a2 = {
+        "roundId": "tp0", "turnNo": 11, "cells": [[25, 25]], "walls": [],
+        "moves": [{"mouseId": "m1", "action": "move", "requested": 5, "steps": 0,
+                   "completed": False, "reason": "teleport", "alive": True, "position": [25, 25]}],
+        "mice": [{"id": "m1", "position": [25, 25], "speed": 5, "hp": 100, "pocket": {}}],
+    }
+    st.decide(a2)
+    assert (10, 5) in st.world.traps
+    assert (25, 25) not in st.world.traps
+
+
+def test_teleport_during_dash_marks_entrance_as_trap():
+    """Если телепорт сработал во время атакующего рывка (dash), клетка входа запоминается."""
+    st = Strategy()
+    cells = [[x, 5] for x in range(0, 12)]
+    a1 = {
+        "roundId": "tp_dash", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [{"id": "m1", "position": [2, 5], "facing": "right", "speed": 5, "hp": 100,
+                  "dashCooldown": 0, "pocket": {}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [7, 5], "facing": "right", "hp": 50, "speed": 5,
+                   "dashCooldown": 2, "pocket": {"coins": 2}, "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmds = st.decide(a1)
+    assert cmds and cmds[0].get("target") == "e1"
+    # Рывок был [[3,5],[4,5],[5,5],[6,5],[7,5]] -> серверу запрошено 4 шага до клетки удара (6,5).
+    a2 = {
+        "roundId": "tp_dash", "turnNo": 11, "cells": [[20, 20]], "walls": [],
+        "moves": [{"mouseId": "m1", "action": "dash", "requested": 4, "steps": 2,
+                   "completed": False, "reason": "teleport", "alive": True, "position": [20, 20]}],
+        "mice": [{"id": "m1", "position": [20, 20], "facing": "right", "speed": 5, "hp": 100, "pocket": {}}],
+    }
+    st.decide(a2)
+    assert (4, 5) in st.world.traps
+
+
+def test_cap_prioritized_over_boots_at_equal_distance():
+    """Кепка защищает и от люков, и от шаров — при равном расстоянии мышь выбирает кепку."""
+    cells = [[x, 5] for x in range(0, 11)]
+    arena = {
+        "roundId": "cap1", "turnNo": 1, "cells": cells, "walls": [],
+        "boots": [[1, 5]], "caps": [[9, 5]],
+        "mice": [{"id": "m1", "position": [5, 5], "speed": 5, "hp": 100, "pocket": {}, "equipment": {}}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1] == [9, 5]
+
+
+def test_size_known_still_splits_pairs_before_exit_reached():
+    """Знание size с 1-го хода НЕ должно отключать координированное разделение пар Бургарда,
+    пока проход до самой центральной зоны 5×5 ещё не открыт."""
+    cells = [[x, 20] for x in range(390, 433)]
+    walls = [[x, 19] for x in range(390, 433)] + [[x, 21] for x in range(390, 433)]
+    arena = {
+        "roundId": "split_sz", "turnNo": 1, "size": [823, 823], "cells": cells, "walls": walls,
+        "mice": [
+            {"id": f"m{i}", "position": [410 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
+            for i in range(4)
+        ],
+    }
+    cmds = {c["id"]: c for c in Strategy().decide(arena)}
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (410 + i) for i in range(4)]
+    assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
+
+
+def test_combat_death_without_moves_entry_is_not_counted_as_evacuation():
+    """Регрессия бага 18518 (ход 24): мышь с 30 HP погибла в фазе 5 (удар врага) ДО фазы 7,
+    поэтому её нет в moves[] — она должна считаться погибшей, а не эвакуированной."""
+    st = Strategy()
+    a1 = {
+        "roundId": "cdeath", "turnNo": 23, "size": [823, 823], "cells": [[35, 411], [36, 365]],
+        "mice": [
+            {"id": "m1", "position": [35, 411], "speed": 5, "hp": 30, "pocket": {"coins": 1}},
+            {"id": "m2", "position": [36, 365], "speed": 5, "hp": 100, "pocket": {"coins": 0}},
+        ],
+    }
+    st.decide(a1)
+    a2 = {
+        "roundId": "cdeath", "turnNo": 24, "size": [823, 823], "cells": [], "mice": [],
+        "moves": [{"mouseId": "m2", "action": "recall", "reason": "recalled", "alive": False, "position": [36, 365]}],
+    }
+    st.decide(a2)
+    assert st.stats["evacuated"] == 0 and st.stats["dead"] == 1 and st.stats["coins_lost"] == 1
+    assert st.world.exit is None

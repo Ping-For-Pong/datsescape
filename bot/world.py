@@ -120,7 +120,11 @@ class World:
     trodden: set[Cell] = field(default_factory=set)  # клетки, где кто-то прошёл без срабатывания ловушки
     ghost_balls: list[dict[str, Any]] = field(default_factory=list)  # шары вне обзора (просчитанные)
     blocked: set[Cell] = field(default_factory=set)  # входы в спавны (сервер обрезает путь с reason=spawn)
+    map_size: tuple[int, int] | None = None
     exit: Cell | None = None
+    exit_zone: set[Cell] = field(default_factory=set)  # клетки зоны эвакуации (5×5 в центре по size или из API)
+    exit_zone_confirmed: bool = False  # True, если зона пришла явно из API или подтверждена эвакуацией
+    non_exit_cells: set[Cell] = field(default_factory=set)  # клетки, где мышь осталась живой (точно не выход)
     mice: list[Mouse] = field(default_factory=list)
     enemies: list[dict[str, Any]] = field(default_factory=list)
     visited: set[Cell] = field(default_factory=set)
@@ -206,9 +210,46 @@ class World:
         self.balls = list(arena.get("traps") or [])
         self._update_ghost_balls(arena)
 
+        size = arena.get("size")
+        if isinstance(size, (list, tuple)) and len(size) >= 2:
+            mw, mh = int(size[0]), int(size[1])
+            if mw > 0 and mh > 0:
+                self.map_size = (mw, mh)
+                if not self.exit_zone_confirmed and not self.exit_zone:
+                    cx, cy = mw // 2, mh // 2
+                    self.exit_zone = {
+                        (cx + dx, cy + dy)
+                        for dx in range(-2, 3)
+                        for dy in range(-2, 3)
+                    } - self.non_exit_cells
+
+        for key in ("exitCells", "evacuationCells", "evacuationZone", "evacuation", "exits", "exitZone"):
+            val = arena.get(key)
+            if isinstance(val, list) and val:
+                parsed: set[Cell] = set()
+                if isinstance(val[0], (int, float)) and len(val) >= 2:
+                    parsed.add(cell(val))
+                else:
+                    for item in val:
+                        pos = item.get("position") if isinstance(item, dict) else item
+                        if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+                            parsed.add(cell(pos))
+                if parsed:
+                    self.exit_zone = parsed
+                    self.exit_zone_confirmed = True
+                    self.exit = (
+                        round(sum(c[0] for c in parsed) / len(parsed)),
+                        round(sum(c[1] for c in parsed) / len(parsed)),
+                    )
+                    break
+
         for key in ("exit", "center", "exitPosition"):
             if arena.get(key):
-                self.exit = cell(arena[key])
+                ec = cell(arena[key])
+                self.exit = ec
+                if not self.exit_zone_confirmed:
+                    self.exit_zone = {ec}
+                    self.exit_zone_confirmed = True
 
         self.mice = [Mouse.parse(m) for m in arena.get("mice") or []]
         for m in self.mice:
@@ -217,6 +258,10 @@ class World:
                 self.walls.discard(m.pos)  # где стоит мышь — там не стена
                 changed.append(m.pos)
             self.visited.add(m.pos)
+            if not self.exit_zone_confirmed and m.pos in self.exit_zone:
+                # Мышь стоит на клетке в начале хода — значит, в конце прошлого хода эта клетка её не эвакуировала.
+                self.non_exit_cells.add(m.pos)
+                self.exit_zone.discard(m.pos)
         if changed:
             self._refresh_frontier(changed)
         self.enemies = list(arena.get("enemy") or [])
@@ -323,16 +368,27 @@ class World:
                         danger.add((pos[0] + dx * k, pos[1] + dy * k))
         return danger
 
-    def guess_exit(self) -> Cell | None:
-        """Выход — в центре круглой карты; сервер его не показывает (в API нет поля).
+    def exit_cells(self) -> set[Cell]:
+        """Известные клетки зоны эвакуации (5×5 по size / API либо подтверждённая точка self.exit)."""
+        if self.exit_zone:
+            return self.exit_zone - self.non_exit_cells
+        if self.exit is not None:
+            return {self.exit}
+        return set()
 
-        1) точный выход, если уже подтверждён эвакуацией (self.exit);
-        2) окружность по ≥3 точкам спавна — самая точная оценка (±1–2 клетки на всех раундах);
-        3) по дуге внешней стены (пересчёт раз в 10 ходов, не затирая удачную подгонку);
+    def guess_exit(self) -> Cell | None:
+        """Выход — квадрат 5×5 в центре круглой карты.
+
+        1) точный выход, если уже подтверждён эвакуацией или полем exit/exitCells (self.exit);
+        2) точный центр по полю size из /api/arena: (W // 2, H // 2) — доступно с 1-го хода!;
+        3) окружность по ≥3 точкам спавна — запасная оценка (±1–2 клетки) для старых записей без size;
+        4) по дуге внешней стены (пересчёт раз в 10 ходов, не затирая удачную подгонку);
         иначе None — тогда мыши просто исследуют.
         """
         if self.exit:
             return self.exit
+        if self.map_size is not None:
+            return self.map_size[0] // 2, self.map_size[1] // 2
         if len(self.spawn_points) >= 3:
             sp_fit = fit_circle([(float(x), float(y)) for x, y in self.spawn_points])
             if sp_fit is not None and 40.0 <= sp_fit[2] <= 1000.0:
