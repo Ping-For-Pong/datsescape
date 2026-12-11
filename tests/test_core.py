@@ -42,3 +42,43 @@ def test_strategy_goes_for_coin_and_heals():
     assert cmds["mouse-1"]["path"][-1] == [13, 7]
     assert is_valid_path((10, 7), [tuple(c) for c in cmds["mouse-1"]["path"]], 5)
     assert cmds["mouse-2"] == {"id": "mouse-2", "heal": 1}
+
+
+def _ring_arena():
+    # Кольцо-коридор вокруг центра (0, 0) радиусом ~10 клеток, мышь на (10, 0).
+    import math
+    cells = sorted({(round(10 * math.cos(a / 100)), round(10 * math.sin(a / 100))) for a in range(0, 629)})
+    cells += [(0, 0)]
+    return {
+        "roundId": "ring", "turnNo": 1, "nextTurnIn": 1,
+        "mice": [{"id": "a", "position": [10, 0], "speed": 5, "hp": 100, "pocket": {}},
+                 {"id": "b", "position": [10, 1], "speed": 5, "hp": 100, "pocket": {}}],
+        "cells": [list(c) for c in cells], "walls": [], "exit": [0, 0],
+    }
+
+
+def test_ring_mode_runner_moves_along_ring(monkeypatch):
+    import math
+
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setenv("DATS_MODE", "ring")
+    st = Strategy()
+    cmds = {c["id"]: c for c in st.decide(_ring_arena())}
+    end = cmds["a"]["path"][-1]
+    assert abs(math.hypot(*end) - 10) <= 1.5  # остался на кольце
+    assert end != [10, 0] and len(cmds["a"]["path"]) >= 3  # и реально продвинулся
+
+
+def test_balls_mode_goes_into_ball(monkeypatch):
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setenv("DATS_MODE", "balls")
+    arena = {
+        "roundId": "b", "turnNo": 1,
+        "mice": [{"id": "a", "position": [0, 0], "speed": 5, "hp": 100, "pocket": {"coins": 0}}],
+        "cells": [[x, 0] for x in range(0, 20)], "walls": [],
+        "traps": [{"position": [12, 0]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1][0] >= 3  # пошла навстречу опасной зоне шара

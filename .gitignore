@@ -10,3 +10,4 @@ records/
 *.log
 .idea/
 .vscode/
+mode.txt

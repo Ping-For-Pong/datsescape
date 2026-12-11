@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 
+from .modes import RingRunner, ball_hunt, read_mode
 from .pathfinding import bfs_all, path_from_tree
 from .world import Cell, Mouse, World
 
@@ -23,16 +24,28 @@ def manhattan(a: Cell, b: Cell) -> int:
 class Strategy:
     def __init__(self) -> None:
         self.world = World()
+        self.ring = RingRunner()
+        self.mode = "normal"
 
     def decide(self, arena: dict) -> list[dict]:
         w = self.world
         w.update(arena)
+        self.mode = read_mode()
         danger = w.ball_danger()
         claimed: set[Cell] = set()
         commands: list[dict] = []
 
+        def safe(c: Cell) -> bool:
+            return w.is_free(c) and c not in danger and not w.trap_active(c)
+
+        runner = self.ring.pick(w) if self.mode == "ring" else None
         for m in w.mice:
-            cmd = self._decide_mouse(m, danger, claimed)
+            cmd = None
+            if runner is not None and m.id == runner.id:
+                cmd = self.ring.command(w, m, safe)
+            elif self.mode == "balls":
+                cmd = ball_hunt(w, m, safe, danger)
+            cmd = cmd or self._decide_mouse(m, danger, claimed)
             if cmd:
                 commands.append(cmd)
         return commands
