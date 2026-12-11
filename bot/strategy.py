@@ -151,6 +151,15 @@ class Strategy:
                 def key(c: Cell) -> float:
                     return dist[c] + INWARD_K * ((c[0] - center[0]) ** 2 + (c[1] - center[1]) ** 2) ** 0.5
             return self._go(m, tree, min(frontier, key=key), claimed, claim_radius=3)
+
+        # 4. Запасной вариант: идти через неизвестность к центру (или как можно дальше).
+        others = [c for c in tree if c != m.pos and c not in claimed]
+        if others:
+            if exit_cell is not None:
+                target = min(others, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
+            else:
+                target = max(others, key=dist.__getitem__)
+            return self._go(m, tree, target, claimed)
         return None
 
     # --- помощники ---
