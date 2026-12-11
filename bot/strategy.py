@@ -659,12 +659,20 @@ class Strategy:
                         soft_danger=soft_danger,
                     )
                     for fm in sheltered_fol:
-                        out[fm.id] = escort_field
-                        sheltered_ids.add(fm.id)
+                        if fm.pos in escort_field[0]:
+                            out[fm.id] = escort_field
+                            sheltered_ids.add(fm.id)
+                        else:
+                            # Ведомый оторван от сапёра (после телепорта — разные компоненты связности):
+                            # отвязываем от недостижимого сапёра и ведём по глобальному осторожному полю!
+                            out[fm.id] = base_wounded if base_wounded is not None else pel_sapper_field
+                            sapper_ids.add(fm.id)
+                            sapper_pos_map.pop(fm.id, None)
                 else:
                     for fm in sheltered_fol:
                         out[fm.id] = base_wounded if base_wounded is not None else pel_sapper_field
-                        sheltered_ids.add(fm.id)
+                        sapper_ids.add(fm.id)
+                        sapper_pos_map.pop(fm.id, None)
 
         return out, sapper_ids, sheltered_ids, sapper_pos_map
 

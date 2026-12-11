@@ -723,6 +723,37 @@ def test_own_spawn_exit_not_permanently_blocked_while_teammate_inside():
     assert (15, 398) not in st.world.blocked
 
 
+def test_disconnected_wounded_follower_does_not_oscillate_after_teleport():
+    """Регрессия 18519 (t=533..562): если сапёра перекинуло телепортом в другую компоненту
+    связности, раненый ведомый не залипает на месте, а идёт по глобальному полю к открытой границе."""
+    # Компонента 1 (раненая m0): коридор x=10..20 (тупик справа в 20, открыто влево в 10).
+    # Компонента 2 (здоровый сапёр m1): отдельно в x=100..110 (разрыв из-за телепорта!).
+    cells = [[x, 5] for x in range(10, 21)] + [[x, 5] for x in range(100, 111)]
+    walls = (
+        [[x, 4] for x in range(10, 22)]
+        + [[x, 6] for x in range(10, 22)]
+        + [[21, 5]]
+        + [[x, 4] for x in range(99, 112)]
+        + [[x, 6] for x in range(99, 112)]
+    )
+    arena = {
+        "roundId": "disc_tp",
+        "turnNo": 50,
+        "size": [400, 400],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "m0", "position": [20, 5], "speed": 5, "hp": 50, "facing": "right", "pocket": {}},
+            {"id": "m1", "position": [105, 5], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+        ],
+    }
+    st = Strategy()
+    cmds = {c["id"]: c for c in st.decide(arena)}
+    # Раненая m0 должна уверенно выходить из тупика (влево к открытой границе x=10), а не топтаться в 20!
+    assert cmds["m0"]["path"][-1][0] <= 16
+    assert "m0" not in st._sheltered_last
+
+
 def test_dead_cavity_not_permanently_cached_across_temp_blocked():
     """Полость, временно отрезанная пометкой входа в спавн (w.blocked), не должна
     пожизненно кэшироваться в _dead_cavities после снятия блокировки."""
