@@ -31,6 +31,7 @@ class Config:
     rps: float
     record_dir: Path | None
     dry_run: bool
+    proxy: str | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -47,4 +48,5 @@ class Config:
             rps=float(os.environ.get("DATS_RPS", "3")),
             record_dir=Path(record) if record else None,
             dry_run=os.environ.get("DATS_DRY_RUN", "0") == "1",
+            proxy=os.environ.get("DATS_PROXY") or None,
         )

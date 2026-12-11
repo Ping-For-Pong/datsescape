@@ -8,6 +8,8 @@ import logging
 import time
 from pathlib import Path
 
+import requests
+
 from .api import ApiError, GameApi
 from .config import Config
 from .strategy import Strategy
@@ -26,7 +28,7 @@ def run() -> None:
         ],
     )
     cfg = Config.from_env()
-    api = GameApi(cfg.base_url, cfg.token, cfg.rps, cfg.record_dir)
+    api = GameApi(cfg.base_url, cfg.token, cfg.rps, cfg.record_dir, cfg.proxy)
     strategy = Strategy()
     last_turn: tuple[str, int] | None = None
     log.info("Старт: %s (dry_run=%s)", cfg.base_url, cfg.dry_run)
@@ -52,6 +54,9 @@ def run() -> None:
             log.info("round=%s turn=%s mice=%d cmds=%d calc=%.0fms",
                      key[0], key[1], len(strategy.world.mice), len(commands), calc_ms)
             time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.5)) + 0.02))
+        except requests.RequestException as e:  # сеть: одна строка в лог, без трассировки
+            log.warning("Сеть: %s", type(e).__name__)
+            time.sleep(0.3)
         except ApiError as e:
             log.warning("%s", e)
             time.sleep(1.0)

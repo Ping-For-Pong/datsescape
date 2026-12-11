@@ -44,11 +44,14 @@ class ApiError(RuntimeError):
 
 
 class GameApi:
-    def __init__(self, base_url: str, token: str, rps: float = 3, record_dir: Path | None = None) -> None:
+    def __init__(self, base_url: str, token: str, rps: float = 3, record_dir: Path | None = None,
+                 proxy: str | None = None) -> None:
         self.base_url = base_url
         self.session = requests.Session()  # keep-alive: не тратим время на новое соединение
         # Не ходим через системный прокси (VPN-клиенты вроде FlClash): игровой сервер нужен напрямую.
         self.session.trust_env = False
+        if proxy:  # явный прокси, например локальный порт FlClash: http://127.0.0.1:7890
+            self.session.proxies = {"http": proxy, "https": proxy}
         self.session.headers.update({"X-Auth-Token": token, "Content-Type": "application/json"})
         self.limiter = RateLimiter(rps)
         self.record_dir = record_dir

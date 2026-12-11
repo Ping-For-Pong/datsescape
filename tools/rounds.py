@@ -8,4 +8,4 @@ from bot.config import Config
 
 if __name__ == "__main__":
     cfg = Config.from_env()
-    print(json.dumps(GameApi(cfg.base_url, cfg.token, cfg.rps).rounds(), ensure_ascii=False, indent=2))
+    print(json.dumps(GameApi(cfg.base_url, cfg.token, cfg.rps, proxy=cfg.proxy).rounds(), ensure_ascii=False, indent=2))
