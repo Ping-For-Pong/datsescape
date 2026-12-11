@@ -30,10 +30,28 @@ class Strategy:
         self.ring = RingRunner()
         self.expedition = Expedition()
         self.mode = "normal"
+        self.last_paths: dict[str, list[Cell]] = {}
+
+    def learn_from_moves(self, arena: dict) -> None:
+        """Сервер сообщает, почему путь обрезан: запоминаем входы в спавн и стены."""
+        w = self.world
+        for mv in arena.get("moves") or []:
+            reason = mv.get("reason")
+            path = self.last_paths.get(str(mv.get("mouseId")))
+            steps = int(mv.get("steps", 0) or 0)
+            if not path or steps >= len(path) or reason not in ("spawn", "wall"):
+                continue
+            bad = path[steps]
+            if reason == "spawn":
+                w.blocked.add(bad)
+            else:
+                w.walls.add(bad)
+                w.passable.discard(bad)
 
     def decide(self, arena: dict) -> list[dict]:
         w = self.world
         w.update(arena)
+        self.learn_from_moves(arena)
         self.mode = read_mode()
         danger = w.ball_danger()
         claimed: set[Cell] = set()
@@ -67,6 +85,7 @@ class Strategy:
             cmd = cmd or self._decide_mouse(m, danger, claimed, eta[m.id])
             if cmd:
                 commands.append(cmd)
+        self.last_paths = {c["id"]: [tuple(p) for p in c["path"]] for c in commands if c.get("path")}
         return commands
 
     def _decide_mouse(self, m: Mouse, danger: set[Cell], claimed: set[Cell], eta: float) -> dict | None:

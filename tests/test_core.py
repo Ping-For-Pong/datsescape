@@ -134,3 +134,31 @@ def test_spawn_points_recorded_per_expedition(monkeypatch):
     st.decide(_corridor_arena(9, [("b", 20, 0)]))
     assert st.world.spawn_points == [(10, 0), (20, 0)]
     assert st.expedition.number == 2
+
+
+def test_real_arena_parses_and_moves_are_valid():
+    real = json.loads((Path(__file__).parent / "fixtures" / "arena_real.json").read_text(encoding="utf-8"))
+    st = Strategy()
+    cmds = st.decide(real)
+    pos = {m["id"]: tuple(m["position"]) for m in real["mice"]}
+    for c in cmds:
+        if c.get("path"):
+            assert is_valid_path(pos[c["id"]], [tuple(p) for p in c["path"]], 5)
+
+
+def test_spawn_entrance_is_learned():
+    st = Strategy()
+    st.decide(ARENA)
+    path = st.last_paths["mouse-1"]
+    nxt = {**ARENA, "turnNo": 126, "moves": [{"mouseId": "mouse-1", "steps": 1, "reason": "spawn"}]}
+    st.decide(nxt)
+    assert path[1] in st.world.blocked
+
+
+def test_ball_danger_follows_facing_and_bounces():
+    w = World()
+    w.update({"roundId": "x", "turnNo": 1, "cells": [[x, 0] for x in range(10)], "walls": [[-1, 0], [10, 0]],
+              "traps": [{"position": [7, 0], "type": "ball", "facing": "right", "active": True}]})
+    d = w.ball_danger()
+    assert (9, 0) in d and (6, 0) in d  # докатился до стены и отскочил назад
+    assert (3, 0) not in d

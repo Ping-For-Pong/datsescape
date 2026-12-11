@@ -87,6 +87,7 @@ class World:
     items: dict[Cell, str] = field(default_factory=dict)  # boots/belts/armors/caps/bags
     traps: dict[Cell, int] = field(default_factory=dict)  # клетка -> ход, когда снова активна
     balls: list[dict[str, Any]] = field(default_factory=list)
+    blocked: set[Cell] = field(default_factory=set)  # входы в спавны (сервер обрезает путь с reason=spawn)
     exit: Cell | None = None
     mice: list[Mouse] = field(default_factory=list)
     enemies: list[dict[str, Any]] = field(default_factory=list)
@@ -139,7 +140,7 @@ class World:
 
     # --- запросы ---
     def is_free(self, c: Cell) -> bool:
-        return c in self.passable and c not in self.walls
+        return c in self.passable and c not in self.walls and c not in self.blocked
 
     def trap_active(self, c: Cell) -> bool:
         return c in self.traps and self.traps[c] <= self.turn
@@ -150,22 +151,38 @@ class World:
         return {c for c in self.passable if any(n not in known for n in neighbors(c))}
 
     def ball_danger(self, horizon: int = 1) -> set[Cell]:
-        """Клетки, через которые может прокатиться шар в ближайшие `horizon` ходов.
+        """Клетки, через которые прокатится шар за `horizon` ходов.
 
-        TODO(Кирилл): точная модель — шар катится 4 клетки/ход от стены до стены;
-        сейчас грубо помечаем квадрат вокруг шара.
+        Формат с сервера: {"position": [x, y], "type": "ball", "facing": "down", "active": true}.
+        Шар катится по facing 4 клетки за ход и отскакивает от стены. Неизвестные клетки
+        считаем проходимыми для шара (осторожнее). Плюс клетка шара и соседи — на случай
+        неточностей модели. TODO(#8): уточнить отскок по реплеям.
         """
         danger: set[Cell] = set()
         for b in self.balls:
-            pos = b.get("position") if isinstance(b, dict) else b
-            if pos is None:
+            if not isinstance(b, dict) or b.get("position") is None:
                 continue
-            bx, by = cell(pos)
-            r = 4 * horizon + 1
-            for dx in range(-r, r + 1):
-                danger.add((bx + dx, by))
-            for dy in range(-r, r + 1):
-                danger.add((bx, by + dy))
+            if b.get("type", "ball") != "ball" or b.get("active") is False:
+                continue
+            pos = cell(b["position"])
+            danger.add(pos)
+            danger.update(neighbors(pos))
+            d = DIRS.get(str(b.get("facing", "")))
+            if d is None:
+                for dx, dy in DIRS.values():
+                    for k in range(1, 4 * horizon + 2):
+                        danger.add((pos[0] + dx * k, pos[1] + dy * k))
+                continue
+            x, y = pos
+            for _ in range(4 * horizon + 1):
+                nxt = (x + d[0], y + d[1])
+                if nxt in self.walls:
+                    d = (-d[0], -d[1])
+                    nxt = (x + d[0], y + d[1])
+                    if nxt in self.walls:
+                        break
+                x, y = nxt
+                danger.add(nxt)
         return danger
 
     def guess_exit(self) -> Cell | None:
