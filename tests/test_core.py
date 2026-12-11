@@ -488,18 +488,18 @@ def test_walked_intermediate_cells_marked_passable_no_phantom_frontier():
 
 
 def test_coordinated_pairs_split_across_two_branches():
-    """Алгоритм Бургарда: 4 мыши на Т-образном перекрёстке делятся на 2 пары —
-    одна идёт в левый открытый коридор, вторая в правый (а не все 4 в одну точку)."""
-    cells = [[x, 0] for x in range(-20, 21)]
-    walls = [[x, -1] for x in range(-20, 21)] + [[x, 1] for x in range(-20, 21)]
+    """Алгоритм Бургарда между колоннами: отряд из 8 мышей (2 колонны по 4) на Т-образном
+    перекрёстке расходится — одна колонна идёт в левый коридор, вторая в правый."""
+    cells = [[x, 0] for x in range(-25, 26)]
+    walls = [[x, -1] for x in range(-25, 26)] + [[x, 1] for x in range(-25, 26)]
     arena = {
         "roundId": "split",
         "turnNo": 5,
         "cells": cells,
         "walls": walls,
         "mice": [
-            {"id": f"m{i}", "position": [i - 2, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}}
-            for i in range(4)
+            {"id": f"m{i}", "position": [i - 4, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}}
+            for i in range(8)
         ],
     }
     st = Strategy()
@@ -507,7 +507,7 @@ def test_coordinated_pairs_split_across_two_branches():
     st.world._circle = (0.0, 200.0, 220.0)
     st.world._circle_turn = 5
     cmds = {c["id"]: c for c in st.decide(arena)}
-    dirs = [cmds[f"m{i}"]["path"][-1][0] - (i - 2) for i in range(4)]
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (i - 4) for i in range(8) if "path" in cmds[f"m{i}"]]
     assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
 
 
@@ -944,20 +944,76 @@ def test_cap_prioritized_over_boots_at_equal_distance():
 
 
 def test_size_known_still_splits_pairs_before_exit_reached():
-    """Знание size с 1-го хода НЕ должно отключать координированное разделение пар Бургарда,
+    """Знание size с 1-го хода НЕ должно отключать разведение двух колонн Бургардом (8–10 мышей),
     пока проход до самой центральной зоны 5×5 ещё не открыт."""
-    cells = [[x, 20] for x in range(390, 433)]
-    walls = [[x, 19] for x in range(390, 433)] + [[x, 21] for x in range(390, 433)]
+    cells = [[x, 20] for x in range(385, 438)]
+    walls = [[x, 19] for x in range(385, 438)] + [[x, 21] for x in range(385, 438)]
     arena = {
         "roundId": "split_sz", "turnNo": 1, "size": [823, 823], "cells": cells, "walls": walls,
         "mice": [
-            {"id": f"m{i}", "position": [410 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
-            for i in range(4)
+            {"id": f"m{i}", "position": [408 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
+            for i in range(8)
         ],
     }
     cmds = {c["id"]: c for c in Strategy().decide(arena)}
-    dirs = [cmds[f"m{i}"]["path"][-1][0] - (410 + i) for i in range(4)]
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (408 + i) for i in range(8) if "path" in cmds[f"m{i}"]]
     assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
+
+
+def test_healthy_followers_follow_sapper_not_detour_frontier():
+    """Регрессия 18520 (t=566..575): здоровый ведомый идёт строго в хвост сапёру, а не
+    уходит в противоположную 30-клеточную trodden-петлю к другой границе."""
+    # Горизонтальный коридор y=10 (x=0..25), тропа слева вверх (x=0, y=0..10) к другой границе.
+    # Сапёр в (15, 10) идёт вправо; ведомый в (10, 10) должен идти ВПРАВО к сапёру, а не налево вверх!
+    cells = [[x, 10] for x in range(0, 25)] + [[0, y] for y in range(0, 10)]
+    walls = (
+        [[x, 9] for x in range(1, 25)]
+        + [[x, 11] for x in range(0, 25)]
+        + [[-1, y] for y in range(0, 11)]
+        + [[1, y] for y in range(0, 9)]
+    )
+    arena = {
+        "roundId": "fol_sap",
+        "turnNo": 10,
+        "size": [400, 400],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "sap", "position": [15, 10], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+            {"id": "fol", "position": [10, 10], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+        ],
+    }
+    st = Strategy()
+    st.world.round_id = "fol_sap"
+    # Левая петля полностью trodden, а между fol и sap лежат 3 свежие клетки (11..13, 10).
+    for y in range(0, 11):
+        st.world.trodden.add((0, y))
+    for x in range(0, 11):
+        st.world.trodden.add((x, 10))
+    st.world.trodden.add((15, 10))
+    cmds = {c["id"]: c for c in st.decide(arena)}
+    # Ведомый fol должен идти вправо (x > 10) к сапёру, а не уходить налево (x < 10)!
+    assert cmds["fol"]["path"][-1][0] > 10
+
+
+def test_ball_bounce_off_danger_triggers_temp_block():
+    """Регрессия 18520 (t=504..507): если мышь дважды попадает на danger и отпрыгивает,
+    эта клетка шара уходит в temp_block на BALL_REROUTE_TTL ходов."""
+    cells = [[x, 5] for x in range(0, 20)] + [[10, y] for y in range(0, 10)]
+    walls = [[x, 4] for x in range(0, 20) if x != 10] + [[x, 6] for x in range(0, 20) if x != 10]
+    st = Strategy()
+    for turn in (10, 12):
+        arena = {
+            "roundId": "bbounce",
+            "turnNo": turn,
+            "size": [400, 400],
+            "cells": cells,
+            "walls": walls,
+            "traps": [{"position": [6, 5], "type": "ball", "facing": "right", "active": True}],
+            "mice": [{"id": "m1", "position": [10, 5], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}],
+        }
+        st.decide(arena)
+    assert st.temp_block.get((10, 5), 0) > 12
 
 
 def test_combat_death_without_moves_entry_is_not_counted_as_evacuation():

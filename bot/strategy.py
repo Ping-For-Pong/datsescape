@@ -34,7 +34,7 @@ SHELTER_COINS = 4  # с ≥4 монет (даже в поясе на 7) мышь
 BALL_REROUTE_TTL = 10  # на сколько ходов блокировать запертый коротким шаром проход (анти-цикл)
 RISK_COST = 6.0  # цена непроверенной клетки для одиночной раненой мыши (проверенная = 1)
 FRESH_COST = 1.8  # цена непроверенной клетки для сапёра-первопроходца
-FOLLOWER_FRESH_COST = 12.0  # здоровые ведомые идут строго по trodden-следу сапёра
+FOLLOWER_FRESH_COST = 8.0  # здоровые ведомые идут строго по trodden-следу за сапёром
 WOUNDED_FRESH_COST = 40.0  # раненые/гружёные ведомые практически никогда не сходят с trodden
 PELOTON_SIZE = int(os.environ.get("DATS_PELOTON_SIZE", "5"))  # 5 мышей = 1 колонна (тест), 10 = 2 колонны (финал)
 ESCORT_MIN_DIST = 2  # минимальный зазор колонны за сапёром (избегаем коллизий в узком коридоре)
@@ -508,7 +508,7 @@ class Strategy:
             can_tank_trap = 1 if (m.hp > LOW_HP or m.cheese > 0 or m.has_cap) else 0
             not_loaded = 1 if (m.coins < m.coin_capacity and m.coins < SHELTER_COINS) else 0
             dist_front = pot.get(m.pos, 9999.0)
-            keep_bonus = 25.0 if (m.id == prev_id and can_tank_trap and not_loaded) else 0.0
+            keep_bonus = 60.0 if (m.id == prev_id and can_tank_trap and not_loaded) else 0.0
             val = (
                 -m.coins * 35.0
                 + m.hp * 0.6
@@ -620,20 +620,40 @@ class Strategy:
             ]
             healthy_fol = [fm for fm in followers if fm not in sheltered_fol]
 
-            # Здоровые ведомые идут строго по trodden-следу сапёра к той же границе (готовы к ротации!).
+            # Здоровые ведомые идут строго в хвост сапёру по его trodden-следу (не к чужой границе!),
+            # чтобы не уходить в 40-клеточные обратные петли (кейс t=566..575 в 18520).
             if healthy_fol:
-                fol_field = multi_source_dijkstra(
-                    pel_seeds,
-                    allowed,
-                    trodden,
-                    trap_all,
-                    fresh_cost=FOLLOWER_FRESH_COST,
-                    trap_cost=TRAP_COOLDOWN_COST,
-                    query_cells={fm.pos for fm in healthy_fol},
-                    soft_danger=soft_danger,
-                )
-                for fm in healthy_fol:
-                    out[fm.id] = fol_field
+                sx, sy = sapper.pos
+                fol_seeds: list[tuple[float, Cell]] = []
+                if sapper.pos in allowed:
+                    fol_seeds.append((0.0, sapper.pos))
+                elif trodden_allowed:
+                    nearest_tr = min(trodden_allowed, key=lambda c: abs(c[0] - sx) + abs(c[1] - sy))
+                    fol_seeds.append((0.0, nearest_tr))
+                if fol_seeds:
+                    fol_field = multi_source_dijkstra(
+                        fol_seeds,
+                        allowed,
+                        trodden,
+                        trap_all,
+                        fresh_cost=FOLLOWER_FRESH_COST,
+                        trap_cost=TRAP_COOLDOWN_COST,
+                        query_cells={fm.pos for fm in healthy_fol},
+                        soft_danger=soft_danger,
+                    )
+                    for fm in healthy_fol:
+                        if fm.pos in fol_field[0]:
+                            out[fm.id] = fol_field
+                        else:
+                            # После телепорта в другую компоненту — идём самостоятельно по глобальному полю.
+                            out[fm.id] = pel_sapper_field
+                            sapper_ids.add(fm.id)
+                            sapper_pos_map.pop(fm.id, None)
+                else:
+                    for fm in healthy_fol:
+                        out[fm.id] = pel_sapper_field
+                        sapper_ids.add(fm.id)
+                        sapper_pos_map.pop(fm.id, None)
 
             # Раненые (≤50 HP, 0 сыра) и гружёные (≥4 монет) держатся в безопасном эскорте на trodden!
             if sheltered_fol:
@@ -1041,11 +1061,15 @@ class Strategy:
             if cmd is not None:
                 return cmd
 
-        # 3б. Если раненый/гружёный ведомый уже стоит вблизи сапёра:
-        #   - если оказался в зоне рывка врага (enemy_zone) — НЕМЕДЛЕННО отступаем по trodden из опасной зоны!
-        #   - иначе НЕ проваливаемся в шаги по неизвестности: поворачиваемся вбок/назад, прикрывая тыл 360°.
+        # 3б. Если ведомый (раненый, гружёный или здоровый вплотную к сапёру) уже на позиции позади сапёра:
+        #   - если в зоне рывка врага (enemy_zone) и укрытый — НЕМЕДЛЕННО отступаем по trodden!
+        #   - иначе НЕ проваливаемся в шаги по неизвестности: прикрываем тыл обзором 360°.
         near_sapper = sapper_pos is not None and manhattan(m.pos, sapper_pos) <= ESCORT_MAX_DIST + 4
-        if is_sheltered and near_sapper and not reachable_exits and m.pos not in danger and m.pos not in active_traps:
+        hold_behind_sapper = (
+            (is_sheltered and near_sapper)
+            or (not is_sapper and sapper_pos is not None and manhattan(m.pos, sapper_pos) <= 4)
+        )
+        if hold_behind_sapper and not reachable_exits and m.pos not in danger and m.pos not in active_traps:
             if m.pos in enemy_zone:
                 safe_retreats = [
                     c
@@ -1263,12 +1287,36 @@ class Strategy:
             if strict_trodden and step not in trodden and step not in exit_cells:
                 # Раненая ведомая мышь на trodden не сходит на непроверенные клетки (защита от 2-го люка).
                 break
-            if not is_sapper and not reachable_exits and sapper_pos is not None and step == sapper_pos and m.pos not in danger:
-                # Не наступаем прямо на клетку сапёра — держим дистанцию колонны без коллизий.
+            if is_sheltered and not reachable_exits and sapper_pos is not None and step == sapper_pos and m.pos not in danger:
+                # Укрытый ведомый не наступает прямо на клетку сапёра — держит безопасный зазор.
                 break
             path.append(step)
             seen.add(step)
             cur = step
+
+        # Анти-цикл для отскока с линии шара (кейс t=504..507 в 18520): если мышь снова и снова
+        # оказывается на danger и вынуждена отскакивать назад — блокируем эту линию на 10 ходов.
+        if m.pos in danger:
+            prev_cnt, prev_turn = self._ball_block_hits.get(m.pos, (0, -100))
+            hits = (prev_cnt + 1) if (w.turn - prev_turn <= BALL_REROUTE_TTL) else 1
+            self._ball_block_hits[m.pos] = (hits, w.turn)
+            if hits >= MAX_BALL_WAIT:
+                until = w.turn + BALL_REROUTE_TTL
+                self.temp_block[m.pos] = until
+                for nb in neighbors(m.pos):
+                    if nb in danger:
+                        self.temp_block[nb] = until
+
+        if blocked_by_ball and blocked_step is not None and blocked_step in danger and 0 < len(path) <= 2:
+            prev_cnt, prev_turn = self._ball_block_hits.get(blocked_step, (0, -100))
+            hits = (prev_cnt + 1) if (w.turn - prev_turn <= BALL_REROUTE_TTL) else 1
+            self._ball_block_hits[blocked_step] = (hits, w.turn)
+            if hits > MAX_BALL_WAIT:
+                until = w.turn + BALL_REROUTE_TTL
+                self.temp_block[blocked_step] = until
+                for nb in neighbors(blocked_step):
+                    if nb in danger:
+                        self.temp_block[nb] = until
 
         # Если мы уже вплотную к линии шара и стоим в безопасности:
         # ждём не больше MAX_BALL_WAIT (2) раз на этой линии шара; если короткий шар держит проход

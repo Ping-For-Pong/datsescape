@@ -127,7 +127,7 @@ def multi_source_dijkstra(
     query_cells: set[Cell] | None = None,
     cutoff_margin: float = 40.0,
     soft_danger: set[Cell] | None = None,
-    soft_cost: float = 8.0,
+    soft_cost: float = 28.0,
 ) -> tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]:
     """Обратный многоисточниковый Дейкстра по всей известной карте.
 
