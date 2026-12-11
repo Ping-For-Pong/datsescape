@@ -317,3 +317,31 @@ def test_dead_mice_do_not_count_as_done():
     assert e.dead == 3 and e._evacuated_guess() == 0
     # ...но отряд выбит (меньше порога отзыва) — фаза возврата, чтобы отозвать выживших.
     assert e.returning
+
+
+def test_trap_avoided_one_turn_before_it_rearms():
+    w = World()
+    w.update({"roundId": "h", "turnNo": 10, "cells": [[0, 0], [1, 0]]})
+    w.traps[(1, 0)] = 12  # включится на ходу 12; команда хода 10 исполняется на 11-м
+    assert w.trap_active((1, 0))
+
+
+def test_hatch_cell_is_not_trodden():
+    w = World()
+    w.update({"roundId": "h", "turnNo": 1, "cells": [[0, 0]],
+              "mice": [{"id": "a", "position": [0, 0], "hp": 50, "pocket": {}}]})
+    w.mark_trap((0, 0), 1)
+    assert not w.is_trodden((0, 0))
+
+
+def test_going_home_beyond_search_radius_heads_to_center():
+    # Коридор длиной 200 к «центру»: выход дальше радиуса поиска, мышь всё равно идёт к нему.
+    from bot import strategy as s
+    cells = [[x, 0] for x in range(0, 200)]
+    arena = {"roundId": "f", "turnNo": 1, "cells": cells, "walls": [],
+             "mice": [{"id": "a", "position": [0, 0], "speed": 5, "hp": 100, "pocket": {"coins": 5}}]}
+    st = Strategy()
+    st.world.exit = (199, 0)
+    cmd = st.decide(arena)[0]
+    assert cmd["path"][-1][0] > 0
+    assert s.INWARD_K > 2

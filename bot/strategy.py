@@ -22,13 +22,18 @@ ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
 HEAL_BELOW = 60  # лечимся заранее: с 50 HP любой люк (−50%) убивает
 LOW_HP = 50  # с таким HP и меньше мышь ходит по проверенным клеткам
 RISK_COST = 4  # цена непроверенной клетки для раненой мыши (проверенная = 1)
+FRESH_COST = 1.5  # то же для здоровой: отряд сам тянется по чужим и своим следам
+STUCK_WINDOW = 8  # мышь, побывавшая за столько ходов не более чем в 2 клетках, — застряла
+UNKNOWN_EXIT_ETA = 40.0  # оценка пути до выхода, если центр ещё не найден
 EXIT_MARGIN = 15  # запас ходов на дорогу к выходу
 RETURN_DETOUR = 4  # на сколько шагов можно отклониться за добычей по дороге к выходу
 UNKNOWN_DETOUR_FACTOR = 1.5  # путь по неизвестной части карты длиннее манхэттенского
 SEARCH_RADIUS = 60  # глубина поиска пути от мыши (по известным и неизвестным клеткам)
 SPAWN_CLEAR_RADIUS = 30
 TARGET_KEEP_TURNS = 40  # сколько ходов держать цель разведки
-INWARD_K = float(os.environ.get("DATS_INWARD_K", "1.0"))  # тяга разведки к центру карты
+# >1 обязательно: при 1.0 любой обход стены вглубь оценивается хуже, чем топтание по краю
+# (dist + r(c) >= r(start)), и мыши за 3 раунда ни разу не подошли к центру ближе 330 клеток.
+INWARD_K = float(os.environ.get("DATS_INWARD_K", "2.5"))  # тяга разведки к центру карты
 
 
 def manhattan(a: Cell, b: Cell) -> int:
@@ -45,6 +50,7 @@ class Strategy:
         self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
         self.targets: dict[str, tuple[Cell, int]] = {}  # мышь -> (цель разведки, ход выбора)
         self._frontier: set[Cell] = set()
+        self._history: dict[str, list[Cell]] = {}
         self._ends: set[Cell] = set()  # конечные клетки наших мышей на этом ходу
         self.temp_block: dict[Cell, int] = {}  # клетка -> до какого хода не заходить (столкновения)
         self._prev_mice: dict[str, Mouse] = {}
@@ -75,6 +81,14 @@ class Strategy:
                         and int(data.get("turnNo", 0)) < before_turn:
                     self.world.update(data)
                     self.learn_from_moves(data)
+                    # Поход тоже восстанавливаем: точки спавна (запасная оценка центра), номер похода.
+                    exp_log = logging.getLogger("bot.expedition")
+                    level = exp_log.level
+                    exp_log.setLevel(logging.WARNING)
+                    try:
+                        self.expedition.update(self.world, {}, ROUND_TURNS)
+                    finally:
+                        exp_log.setLevel(level)
                     n += 1
         self.last_paths = {}
         return n
@@ -221,13 +235,16 @@ class Strategy:
                 return False
             return True
 
-        if m.hp <= LOW_HP:
-            # Раненая мышь: люк (−50% HP) её убьёт. Предпочитаем клетки, где уже кто-то прошёл.
-            def cost(c: Cell) -> float:
-                return 1.0 if c in w.trodden else RISK_COST
-            tree, dist = dijkstra_dist(m.pos, passable, cost, max_cost=SEARCH_RADIUS * 2)
-        else:
-            tree, dist = bfs_dist(m.pos, passable, max_dist=SEARCH_RADIUS)
+        # Предпочитаем клетки, где уже кто-то прошёл (люков там нет); раненая — тем более:
+        # люк (−50% HP) её убьёт.
+        fresh = RISK_COST if m.hp <= LOW_HP else FRESH_COST
+
+        def cost(c: Cell) -> float:
+            return 1.0 if w.is_trodden(c) else fresh
+        tree, dist = dijkstra_dist(m.pos, passable, cost, max_cost=SEARCH_RADIUS * fresh)
+        stuck = self._is_stuck(m)
+        if stuck:
+            self.targets.pop(m.id, None)
         turns_left = ROUND_TURNS - w.turn
         exit_cell, exit_anchor, exit_dist = self._exit
 
@@ -253,8 +270,20 @@ class Strategy:
                 if on_way:
                     return self._go(m, tree, min(on_way, key=dist.__getitem__), claimed)
             target = exit_cell if exit_cell in tree else exit_anchor
-            if target in tree:
+            if target in tree and target != m.pos:
                 return self._go(m, tree, target, claimed)
+            # Выход дальше радиуса поиска (или мы у «якоря»): идём к самой близкой к центру
+            # достижимой клетке, в том числе через неизвестность. Раньше мышь с 5 монетами
+            # здесь проваливалась в сбор/разведку у края.
+            if exit_cell is not None:
+                return self._toward(m, tree, exit_cell, claimed)
+
+        # Застряла (качается между 2 клетками): сбрасываем цель и пробиваемся к центру.
+        if stuck and exit_cell is not None:
+            cmd = self._toward(m, tree, exit_cell, claimed)
+            if cmd:
+                log.info("Мышь %s застряла в %s — иду к центру", m.id[:8], m.pos)
+                return cmd
 
         # 2. Ближайшая добыча, на которую ещё никто не претендует.
         if loot:
@@ -289,6 +318,19 @@ class Strategy:
             return self._go(m, tree, target, claimed)
         return None
 
+    def _toward(self, m: Mouse, tree: dict, goal: Cell, claimed: set[Cell]) -> dict | None:
+        others = [c for c in tree if c != m.pos and c not in claimed]
+        if not others:
+            return None
+        target = min(others, key=lambda c: (c[0] - goal[0]) ** 2 + (c[1] - goal[1]) ** 2)
+        return self._go(m, tree, target, claimed)
+
+    def _is_stuck(self, m: Mouse) -> bool:
+        h = self._history.setdefault(m.id, [])
+        h.append(m.pos)
+        del h[:-STUCK_WINDOW]
+        return len(h) == STUCK_WINDOW and len(set(h)) <= 2
+
     def _kept_target(self, m: Mouse, dist: dict, turn: int, claimed: set[Cell]) -> Cell | None:
         """Прошлая цель разведки, если она ещё имеет смысл и её не заняла другая наша мышь."""
         prev = self.targets.get(m.id)
@@ -307,7 +349,7 @@ class Strategy:
     def _exit_steps(self, pos: Cell) -> float:
         exit_cell, anchor, exit_dist = self._exit
         if exit_cell is None:
-            return 0.0
+            return UNKNOWN_EXIT_ETA  # иначе eta=0 и отзыв никогда не выгоден
         if pos in exit_dist:
             return exit_dist[pos] + (manhattan(anchor, exit_cell) if anchor else 0)
         return manhattan(pos, exit_cell) * UNKNOWN_DETOUR_FACTOR

@@ -168,8 +168,14 @@ class World:
         """Ловушка сработала на ходу N: выключена до N+5, снова активна с N+6."""
         self.traps[c] = fired_turn + HATCH_TELEPORT_COOLDOWN
 
-    def trap_active(self, c: Cell) -> bool:
-        return c in self.traps and self.traps[c] <= self.turn
+    def trap_active(self, c: Cell, ahead: int = 2) -> bool:
+        """Люк опасен, если включится к моменту, когда мышь там окажется: команда этого хода
+        исполняется на следующем, плюс запас в ход (на тесте мышь трижды наступила на один люк)."""
+        return c in self.traps and self.traps[c] <= self.turn + ahead
+
+    def is_trodden(self, c: Cell) -> bool:
+        """Проверенная клетка: по ней прошли, и это не известный люк."""
+        return c in self.trodden and c not in self.traps
 
     def frontier(self) -> set[Cell]:
         """Известные проходимые клетки, у которых есть неизвестный сосед."""
@@ -248,7 +254,8 @@ class World:
         if self.exit:
             return self.exit
         if self.turn - self._circle_turn >= 10:
-            self._circle = boundary_circle(self.passable | self.walls)
+            # Не затираем найденный круг: при открытии новых сторон карты подгонка может не сойтись.
+            self._circle = boundary_circle(self.passable | self.walls) or self._circle
             self._circle_turn = self.turn
         if self._circle is not None:
             return round(self._circle[0]), round(self._circle[1])
