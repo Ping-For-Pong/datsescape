@@ -82,3 +82,55 @@ def test_balls_mode_goes_into_ball(monkeypatch):
     }
     cmd = Strategy().decide(arena)[0]
     assert cmd["path"][-1][0] >= 3  # пошла навстречу опасной зоне шара
+
+
+def test_fit_circle_finds_center():
+    from bot.geometry import center_cell
+    assert center_cell([(110, 50), (50, 110), (-10, 50)]) == (50, 50)
+    assert center_cell([(0, 0), (1, 1)]) is None
+
+
+def _corridor_arena(turn, mice, round_id="r"):
+    return {
+        "roundId": round_id, "turnNo": turn, "exit": [0, 0],
+        "cells": [[x, 0] for x in range(0, 40)], "walls": [],
+        "mice": [{"id": i, "position": [x, 0], "speed": 5, "hp": 100, "pocket": {"coins": c}} for i, x, c in mice],
+    }
+
+
+def test_return_phase_after_half_squad_gone(monkeypatch):
+    monkeypatch.setenv("DATS_MODE", "normal")
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    st = Strategy()
+    six = [(c, 30 + i, 0) for i, c in enumerate("abcdefgh")]
+    st.decide(_corridor_arena(1, six))
+    assert not st.expedition.returning
+    # Четверо из восьми ушли — половина отряда готова, остальные (их >3, отзыв недоступен) идут к выходу.
+    cmds = {c["id"]: c for c in st.decide(_corridor_arena(2, six[:4]))}
+    assert st.expedition.returning
+    assert cmds["a"]["path"][-1][0] < 30
+
+
+def test_recall_stragglers_when_waiting_is_expensive(monkeypatch):
+    import bot.expedition as ex
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setenv("DATS_MODE", "normal")
+    monkeypatch.setattr(ex, "DEFAULT_INCOME", 50.0)
+    st = Strategy()
+    squad = [(f"m{i}", 39, 0) for i in range(4)]
+    st.decide(_corridor_arena(1, squad))
+    cmds = st.decide(_corridor_arena(2, [("m0", 39, 0)]))  # одна пустая мышь далеко от выхода
+    assert cmds == [{"id": "m0", "recall": True}]
+
+
+def test_spawn_points_recorded_per_expedition(monkeypatch):
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    st = Strategy()
+    st.decide(_corridor_arena(1, [("a", 10, 0)]))
+    st.decide(_corridor_arena(2, []))
+    st.decide(_corridor_arena(9, [("b", 20, 0)]))
+    assert st.world.spawn_points == [(10, 0), (20, 0)]
+    assert st.expedition.number == 2

@@ -76,3 +76,20 @@ def is_valid_path(start: Cell, path: list[Cell], limit: int) -> bool:
             return False
         prev = c
     return True
+
+
+def bfs_dist(start: Cell, passable: Passable, max_dist: int = 10_000) -> tuple[dict[Cell, Cell | None], dict[Cell, int]]:
+    """То же, что bfs_all, но дополнительно возвращает расстояния в шагах."""
+    parent: dict[Cell, Cell | None] = {start: None}
+    dist = {start: 0}
+    q = deque([start])
+    while q:
+        c = q.popleft()
+        if dist[c] >= max_dist:
+            continue
+        for n in neighbors(c):
+            if n not in parent and passable(n):
+                parent[n] = c
+                dist[n] = dist[c] + 1
+                q.append(n)
+    return parent, dist

@@ -1,0 +1,134 @@
+"""Синхронный поход (issue #17, docs/ANALYSIS.md §2).
+
+Эвакуированная мышь уходит с карты, а новый отряд появляется, только когда наших
+мышей на карте не осталось. Поэтому поход должен заканчиваться дружно:
+
+* фаза СБОРА — мыши собирают добычу и исследуют карту;
+* фаза ВОЗВРАТА — все идут к выходу, подбирая добычу только по пути;
+* ОТЗЫВ — если на карте ≤3 мыши и ждать их дольше, чем стоит штраф, отзываем.
+
+Фаза возврата включается, когда «готовы» (полны или уже ушли) RETURN_DONE_SHARE
+отряда, когда поход длится дольше MAX_EXPEDITION_TURNS, или когда до конца раунда
+осталось меньше, чем нужно на дорогу.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import os
+from dataclasses import dataclass, field
+
+from .world import Cell, Mouse, World
+
+log = logging.getLogger(__name__)
+
+RETURN_DONE_SHARE = float(os.environ.get("DATS_RETURN_SHARE", "0.5"))
+MAX_EXPEDITION_TURNS = int(os.environ.get("DATS_MAX_EXPEDITION", "150"))
+END_MARGIN = 10  # запас ходов к концу раунда
+RECALL_MAX = 3  # отзыв доступен при ≤3 мышах на карте
+RESPAWN_WAIT = 5
+DEFAULT_INCOME = 8.0  # очков за ход, пока нет статистики
+
+
+@dataclass
+class Expedition:
+    round_id: str | None = None
+    number: int = 0
+    start_turn: int = 0
+    initial: int = 0
+    returning: bool = False
+    prev_ids: set[str] = field(default_factory=set)
+    prev_pos: dict[str, Cell] = field(default_factory=dict)
+    gone: int = 0  # мыши, покинувшие карту в этом походе (эвакуация или смерть)
+    recall_now: bool = False
+    # Статистика для оценки дохода за ход.
+    total_turns: int = 0
+    total_coins_out: int = 0
+    _coins_prev: dict[str, int] = field(default_factory=dict)
+
+    def update(self, w: World, eta: dict[str, float], round_turns: int) -> None:
+        if w.round_id != self.round_id:
+            self.__init__()
+            self.round_id = w.round_id
+        ids = {m.id for m in w.mice}
+
+        if ids and not self.prev_ids:
+            self._start(w)
+        elif self.prev_ids and not ids:
+            self._finish(w)
+
+        disappeared = self.prev_ids - ids
+        if disappeared:
+            self.gone += len(disappeared)
+            for mid in disappeared:
+                self.total_coins_out += self._coins_prev.get(mid, 0)  # верхняя оценка: считаем, что сдала
+
+        self.prev_ids = ids
+        self.prev_pos = {m.id: m.pos for m in w.mice}
+        self._coins_prev = {m.id: m.coins for m in w.mice}
+        if not ids:
+            return
+
+        if not self.returning:
+            done = self.gone + sum(1 for m in w.mice if m.coins >= m.coin_capacity)
+            age = w.turn - self.start_turn
+            turns_left = round_turns - w.turn
+            max_eta = max(eta.values(), default=0)
+            if (
+                done >= RETURN_DONE_SHARE * max(1, self.initial)
+                or age >= MAX_EXPEDITION_TURNS
+                or turns_left <= max_eta + END_MARGIN
+            ):
+                self.returning = True
+                log.info("Поход %d: фаза возврата (ход %d, готово %d/%d, возраст %d)",
+                         self.number, w.turn, done, self.initial, age)
+
+        self.recall_now = self._should_recall(w, eta, round_turns)
+
+    # --- решения ---
+    def _should_recall(self, w: World, eta: dict[str, float], round_turns: int) -> bool:
+        if not self.returning or not 0 < len(w.mice) <= RECALL_MAX:
+            return False
+        if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN:
+            return False  # новый отряд всё равно ничего не успеет
+        carried = sum(m.coins for m in w.mice) * 15 + len(w.mice)  # что потеряем
+        lost_so_far = max(0, self.gone - self._evacuated_guess())
+        penalty_extra = math.ceil(w_score_guess(w) * 0.005 * (lost_so_far + len(w.mice))) - math.ceil(
+            w_score_guess(w) * 0.005 * lost_so_far
+        )
+        wait = max((eta.get(m.id, 0) for m in w.mice), default=0)
+        return carried + penalty_extra < wait * self.income()
+
+    def _evacuated_guess(self) -> int:
+        return self.gone  # без логов не отличаем смерть от эвакуации; уточнить по /api/logs
+
+    def income(self) -> float:
+        if self.total_turns < 30 or self.total_coins_out == 0:
+            return DEFAULT_INCOME
+        return 15 * self.total_coins_out / self.total_turns
+
+    def is_returning(self, m: Mouse) -> bool:
+        return self.returning
+
+    # --- события ---
+    def _start(self, w: World) -> None:
+        self.number += 1
+        self.start_turn = w.turn
+        self.initial = len(w.mice)
+        self.returning = False
+        self.gone = 0
+        xs = [m.pos[0] for m in w.mice]
+        ys = [m.pos[1] for m in w.mice]
+        spawn = (round(sum(xs) / len(xs)), round(sum(ys) / len(ys)))
+        w.spawn_points.append(spawn)
+        log.info("Поход %d начат на ходу %d, спавн %s, мышей %d", self.number, w.turn, spawn, self.initial)
+
+    def _finish(self, w: World) -> None:
+        self.total_turns += w.turn - self.start_turn + RESPAWN_WAIT
+        log.info("Поход %d завершён на ходу %d (длина %d)", self.number, w.turn, w.turn - self.start_turn)
+
+
+def w_score_guess(w: World) -> float:
+    """Текущий счёт раунда, если сервер его отдаёт; иначе грубая оценка 0.
+    TODO(#2): найти поле счёта в /api/arena."""
+    return 0.0

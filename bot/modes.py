@@ -26,6 +26,9 @@ MODE_FILE = Path(__file__).resolve().parent.parent / "mode.txt"
 # Параметры бегуна — подобрать на тренировках.
 RING_RADIUS_FACTOR = float(os.environ.get("DATS_RING_FACTOR", "0.9"))  # кольцо ≈ 90% от радиуса карты
 RING_RADIUS_PENALTY = 2.0  # штраф за отклонение от радиуса кольца (клеток дуги за клетку радиуса)
+# Сколько ходов бегун бежит, прежде чем вернуться в обычную игру. Пока бегун на карте,
+# поход не закончится и новый отряд не появится — это главная цена достижения.
+RING_MAX_TURNS = int(os.environ.get("DATS_RING_MAX_TURNS", "300"))
 BALL_HUNT_RADIUS = 10  # насколько далеко мышь без монет идёт к шару
 
 
@@ -49,16 +52,22 @@ class RingRunner:
         self.round_id: str | None = None
         self.runner_id: str | None = None
         self.direction = 0  # +1 / -1: направление обхода, фиксируется на первом ходу бега
+        self.start_turn: int | None = None
 
     def pick(self, world: World) -> Mouse | None:
         if world.round_id != self.round_id:
-            self.round_id, self.runner_id, self.direction = world.round_id, None, 0
+            self.round_id, self.runner_id, self.direction, self.start_turn = world.round_id, None, 0, None
         alive = {m.id: m for m in world.mice}
         if self.runner_id not in alive:
             # Бегун погиб или эвакуировался — забег прерван, выбираем нового.
             self.runner_id = min(alive) if alive else None
             self.direction = 0
         return alive.get(self.runner_id) if self.runner_id else None
+
+    def still_running(self, world: World) -> bool:
+        if self.start_turn is None:
+            self.start_turn = world.turn
+        return world.turn - self.start_turn < RING_MAX_TURNS
 
     def command(self, world: World, m: Mouse, passable) -> dict | None:
         center = world.guess_exit()

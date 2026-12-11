@@ -12,6 +12,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .geometry import center_cell
+
 Cell = tuple[int, int]
 
 # TODO(issue: схема API): проверить, куда смотрит "up" — в сторону -Y или +Y.
@@ -89,6 +91,7 @@ class World:
     mice: list[Mouse] = field(default_factory=list)
     enemies: list[dict[str, Any]] = field(default_factory=list)
     visited: set[Cell] = field(default_factory=set)
+    spawn_points: list[Cell] = field(default_factory=list)  # центры отряда в начале каждого похода
 
     def update(self, arena: dict[str, Any]) -> None:
         rid = str(arena.get("roundId"))
@@ -170,6 +173,10 @@ class World:
         ограничивающего прямоугольника всего увиденного."""
         if self.exit:
             return self.exit
+        # Спавны лежат на окружности карты: по 3+ спавнам центр находится точно.
+        center = center_cell(self.spawn_points)
+        if center is not None:
+            return center
         known = self.passable | self.walls
         if not known:
             return None
