@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 
 from .world import Cell, Mouse, World
@@ -25,7 +26,9 @@ log = logging.getLogger(__name__)
 RETURN_DONE_SHARE = float(os.environ.get("DATS_RETURN_SHARE", "0.5"))
 MAX_EXPEDITION_TURNS = int(os.environ.get("DATS_MAX_EXPEDITION", "150"))
 END_MARGIN = 10  # запас ходов к концу раунда
-RECALL_MAX = 3  # отзыв доступен при ≤3 мышах на карте
+# Отзыв доступен, только если активных мышей СТРОГО МЕНЬШЕ порога (сервер: "recall needs fewer
+# than 3 active mice"). Порог уточняется по тексту ошибки сервера (learn_recall_error).
+RECALL_THRESHOLD = int(os.environ.get("DATS_RECALL_THRESHOLD", "3"))
 RESPAWN_WAIT = 5
 DEFAULT_INCOME = 8.0  # очков за ход, пока нет статистики
 
@@ -41,6 +44,8 @@ class Expedition:
     prev_pos: dict[str, Cell] = field(default_factory=dict)
     gone: int = 0  # мыши, покинувшие карту в этом походе (эвакуация или смерть)
     recall_now: bool = False
+    recall_threshold: int = RECALL_THRESHOLD
+    recall_rejected_turn: int = -1  # после отказа сервера не просим отзыв в этом походе
     # Статистика для оценки дохода за ход.
     total_turns: int = 0
     total_coins_out: int = 0
@@ -48,8 +53,10 @@ class Expedition:
 
     def update(self, w: World, eta: dict[str, float], round_turns: int) -> None:
         if w.round_id != self.round_id:
+            threshold = self.recall_threshold
             self.__init__()
             self.round_id = w.round_id
+            self.recall_threshold = threshold
         ids = {m.id for m in w.mice}
 
         if ids and not self.prev_ids:
@@ -87,10 +94,15 @@ class Expedition:
 
     # --- решения ---
     def _should_recall(self, w: World, eta: dict[str, float], round_turns: int) -> bool:
-        if not self.returning or not 0 < len(w.mice) <= RECALL_MAX:
+        if not self.returning or not 0 < len(w.mice) < self.recall_threshold:
             return False
-        if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN:
-            return False  # новый отряд всё равно ничего не успеет
+        if self.recall_rejected_turn >= self.start_turn:
+            return False
+        # Новый отряд должен успеть дойти до выхода и обратно; иначе отзыв — просто штраф.
+        # Как оценку пути нового отряда берём текущее время пути до выхода.
+        max_eta = max(eta.values(), default=0)
+        if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN + max(2 * max_eta, 20):
+            return False
         carried = sum(m.coins for m in w.mice) * 15 + len(w.mice)  # что потеряем
         lost_so_far = max(0, self.gone - self._evacuated_guess())
         penalty_extra = math.ceil(w_score_guess(w) * 0.005 * (lost_so_far + len(w.mice))) - math.ceil(
@@ -98,6 +110,18 @@ class Expedition:
         )
         wait = max((eta.get(m.id, 0) for m in w.mice), default=0)
         return carried + penalty_extra < wait * self.income()
+
+    def learn_recall_error(self, errors: list[str], turn: int) -> bool:
+        """Сервер отклонил отзыв: запоминаем порог из текста ошибки и больше не просим."""
+        text = " ".join(map(str, errors))
+        if "recall" not in text:
+            return False
+        m = re.search(r"fewer than (\d+)", text)
+        if m:
+            self.recall_threshold = int(m.group(1))
+        self.recall_rejected_turn = turn
+        log.warning("Отзыв отклонён сервером (порог %d): %s", self.recall_threshold, text)
+        return True
 
     def _evacuated_guess(self) -> int:
         return self.gone  # без логов не отличаем смерть от эвакуации; уточнить по /api/logs

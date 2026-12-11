@@ -50,8 +50,14 @@ def run() -> None:
                 if strategy.want_recall:
                     log.info("Отзыв отряда")
                 resp = api.move(key[0], key[1], commands, recall=strategy.want_recall)
-                if isinstance(resp, dict) and resp.get("errors"):
-                    log.warning("move errors: %s", resp["errors"])
+                errors = resp.get("errors") if isinstance(resp, dict) else None
+                if errors and strategy.want_recall and strategy.expedition.learn_recall_error(errors, key[1]):
+                    # Отзыв не прошёл — запрос отклонён целиком; отправляем обычные команды.
+                    strategy.want_recall = False
+                    resp = api.move(key[0], key[1], commands)
+                    errors = resp.get("errors") if isinstance(resp, dict) else None
+                if errors:
+                    log.warning("move errors: %s", errors)
             last_turn = key
             log.info("round=%s turn=%s mice=%d cmds=%d calc=%.0fms",
                      key[0], key[1], len(strategy.world.mice), len(commands), calc_ms)

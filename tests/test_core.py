@@ -122,7 +122,7 @@ def test_recall_stragglers_when_waiting_is_expensive(monkeypatch):
     squad = [(f"m{i}", 39, 0) for i in range(4)]
     st.decide(_corridor_arena(1, squad))
     cmds = st.decide(_corridor_arena(2, [("m0", 39, 0)]))  # одна пустая мышь далеко от выхода
-    assert cmds == [] and st.want_recall
+    assert st.want_recall and cmds  # команды мышам всё равно посчитаны (на случай отказа)
 
 
 def test_spawn_points_recorded_per_expedition(monkeypatch):
@@ -161,7 +161,7 @@ def test_ball_danger_follows_facing_and_bounces():
               "traps": [{"position": [7, 0], "type": "ball", "facing": "right", "active": True}]})
     d = w.ball_danger()
     assert (9, 0) in d and (6, 0) in d  # докатился до стены и отскочил назад
-    assert (3, 0) not in d
+    assert (1, 0) not in d
 
 
 def test_mouse_with_unknown_behind_still_moves():
@@ -170,3 +170,33 @@ def test_mouse_with_unknown_behind_still_moves():
              "mice": [{"id": "a", "position": [5, 5], "speed": 5, "hp": 100, "pocket": {}}]}
     cmds = Strategy().decide(arena)
     assert cmds and cmds[0]["path"][0] == [5, 4]
+
+
+def _recall_setup(monkeypatch, n_left, turn=2):
+    import bot.expedition as ex
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setenv("DATS_MODE", "normal")
+    monkeypatch.setattr(ex, "DEFAULT_INCOME", 50.0)
+    st = Strategy()
+    st.decide(_corridor_arena(turn - 1, [(f"m{i}", 39, 0) for i in range(5)]))
+    st.decide(_corridor_arena(turn, [(f"m{i}", 39, 0) for i in range(n_left)]))
+    return st
+
+
+def test_no_recall_with_three_mice(monkeypatch):
+    # Сервер: "recall needs fewer than 3 active mice, the squad has 3".
+    assert not _recall_setup(monkeypatch, 3).want_recall
+    assert _recall_setup(monkeypatch, 2).want_recall
+
+
+def test_no_recall_near_round_end(monkeypatch):
+    assert not _recall_setup(monkeypatch, 1, turn=880).want_recall
+
+
+def test_recall_error_is_learned():
+    from bot.expedition import Expedition
+    e = Expedition()
+    assert e.learn_recall_error(["recall needs fewer than 2 active mice, the squad has 2"], 10)
+    assert e.recall_threshold == 2 and e.recall_rejected_turn == 10
+    assert not e.learn_recall_error(["something else"], 11)

@@ -78,9 +78,8 @@ class Strategy:
 
         self.expedition.update(w, eta, ROUND_TURNS)
         runner = self.ring.pick(w) if self.mode == "ring" else None
+        # Команды мышам считаем всегда: если сервер откажет в отзыве, main.py переотправит их без него.
         self.want_recall = bool(self.expedition.recall_now and runner is None)
-        if self.want_recall:
-            return []
 
         for m in w.mice:
             cmd = None

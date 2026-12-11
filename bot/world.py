@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +21,9 @@ Cell = tuple[int, int]
 DIRS: dict[str, Cell] = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 VEC_TO_DIR = {v: k for k, v in DIRS.items()}
 
+# По реплею тестового раунда шар проходит ~6 клеток за ход (в документации 4). Плюс запас.
+BALL_SPEED = int(os.environ.get("DATS_BALL_SPEED", "6"))
+BALL_MARGIN = 2
 HATCH_TELEPORT_COOLDOWN = 6  # ловушка снова активна на ходу N + 6
 
 
@@ -172,11 +176,11 @@ class World:
             d = DIRS.get(str(b.get("facing", "")))
             if d is None:
                 for dx, dy in DIRS.values():
-                    for k in range(1, 4 * horizon + 2):
+                    for k in range(1, BALL_SPEED * horizon + BALL_MARGIN + 1):
                         danger.add((pos[0] + dx * k, pos[1] + dy * k))
                 continue
             x, y = pos
-            for _ in range(4 * horizon + 1):
+            for _ in range(BALL_SPEED * horizon + BALL_MARGIN):
                 nxt = (x + d[0], y + d[1])
                 if nxt in self.walls:
                     d = (-d[0], -d[1])
