@@ -238,3 +238,26 @@ def test_exploration_target_is_kept():
                                        "speed": 5, "hp": 100, "pocket": {}}]}
     st.decide(a2)
     assert st.targets["a"][0] == t1
+
+
+def test_no_recall_when_carrying_coins(monkeypatch):
+    import bot.expedition as ex
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setattr(ex, "DEFAULT_INCOME", 50.0)
+    st = Strategy()
+    st.decide(_corridor_arena(1, [(f"m{i}", 39, 0) for i in range(5)]))
+    st.decide(_corridor_arena(2, [("m0", 39, 2)]))
+    assert not st.want_recall
+
+
+def test_departures_are_counted():
+    st = Strategy()
+    a1 = {**ARENA, "mice": [{"id": "m1", "position": [10, 7], "hp": 100, "pocket": {"coins": 3}},
+                            {"id": "m2", "position": [11, 7], "hp": 100, "pocket": {"coins": 2}}]}
+    st.decide(a1)
+    a2 = {**ARENA, "turnNo": 126, "mice": [],
+          "moves": [{"mouseId": "m1", "alive": True, "position": [12, 7]},
+                    {"mouseId": "m2", "alive": False, "reason": "dead", "position": [11, 7]}]}
+    st.decide(a2)
+    assert st.stats["coins"] == 3 and st.stats["evacuated"] == 1 and st.stats["dead"] == 1

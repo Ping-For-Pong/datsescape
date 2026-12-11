@@ -104,6 +104,8 @@ class Expedition:
         max_eta = max(eta.values(), default=0)
         if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN + max(2 * max_eta, 20):
             return False
+        if any(m.coins > 0 for m in w.mice):
+            return False  # груз при отзыве сгорает — мышей с монетами не отзываем
         carried = sum(m.coins for m in w.mice) * 15 + len(w.mice)  # что потеряем
         lost_so_far = max(0, self.gone - self._evacuated_guess())
         penalty_extra = math.ceil(w_score_guess(w) * 0.005 * (lost_so_far + len(w.mice))) - math.ceil(

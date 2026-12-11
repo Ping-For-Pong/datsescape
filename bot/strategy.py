@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from .expedition import Expedition
 from .modes import RingRunner, ball_hunt, read_mode
 from .pathfinding import bfs_dist, path_from_tree
 from .world import Cell, Mouse, World
+
+log = logging.getLogger("bot.strategy")
 
 ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
 HEAL_BELOW = 50
@@ -39,6 +42,8 @@ class Strategy:
         self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
         self.targets: dict[str, tuple[Cell, int]] = {}  # мышь -> (цель разведки, ход выбора)
         self._frontier: set[Cell] = set()
+        self._prev_mice: dict[str, Mouse] = {}
+        self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
 
     def warm_start(self, record_file: Path, round_id: str, before_turn: int) -> int:
         """После перезапуска восстановить память о карте из записи текущего раунда.
@@ -68,6 +73,32 @@ class Strategy:
                     n += 1
         self.last_paths = {}
         return n
+
+    def _log_departures(self, arena: dict) -> None:
+        """Пишем в лог, какие мыши ушли с карты: эвакуация (сдала монеты) или гибель."""
+        w = self.world
+        if str(arena.get("roundId")) != getattr(self, "_stats_round", None):
+            self._stats_round = str(arena.get("roundId"))
+            self.stats = {k: 0 for k in self.stats}
+            self._prev_mice = {}
+        now = {m.id: m for m in w.mice}
+        moves = {str(mv.get("mouseId")): mv for mv in arena.get("moves") or []}
+        for mid, m in self._prev_mice.items():
+            if mid in now:
+                continue
+            mv = moves.get(mid, {})
+            if mv.get("reason") == "recalled" or mv.get("action") == "recall":
+                log.info("Отозвана: мышь %s, монет %d", mid[:8], m.coins)
+            elif mv.get("alive") is False or mv.get("reason") == "dead":
+                self.stats["dead"] += 1
+                self.stats["coins_lost"] += m.coins
+                log.info("Гибель: мышь %s в %s, потеряно монет %d", mid[:8], mv.get("position", m.pos), m.coins)
+            else:
+                self.stats["evacuated"] += 1
+                self.stats["coins"] += m.coins
+                log.info("ЭВАКУАЦИЯ: мышь %s сдала %d монет (+%d очков) в %s. Всего за раунд: %d монет",
+                         mid[:8], m.coins, 15 * m.coins + 1, mv.get("position", m.pos), self.stats["coins"])
+        self._prev_mice = now
 
     def learn_from_moves(self, arena: dict) -> None:
         """Сервер сообщает, почему путь обрезан: запоминаем входы в спавн и стены."""
@@ -104,6 +135,7 @@ class Strategy:
         w = self.world
         w.update(arena)
         self.learn_from_moves(arena)
+        self._log_departures(arena)
         self.mode = read_mode()
         self._frontier = w.frontier()
         alive = {m.id for m in w.mice}

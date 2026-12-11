@@ -66,8 +66,10 @@ def run() -> None:
                 if errors:
                     log.warning("move errors: %s", errors)
             last_turn = key
-            log.info("round=%s turn=%s mice=%d cmds=%d calc=%.0fms",
-                     key[0], key[1], len(strategy.world.mice), len(commands), calc_ms)
+            st = strategy.stats
+            log.info("round=%s turn=%s mice=%d cmds=%d calc=%.0fms | сдано монет=%d эвакуировано=%d погибло=%d",
+                     key[0], key[1], len(strategy.world.mice), len(commands), calc_ms,
+                     st["coins"], st["evacuated"], st["dead"])
             time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.5)) + 0.02))
         except requests.RequestException as e:  # сеть: одна строка в лог, без трассировки
             log.warning("Сеть: %s", type(e).__name__)
