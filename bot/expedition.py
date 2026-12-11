@@ -30,6 +30,7 @@ END_MARGIN = 10  # запас ходов к концу раунда
 # than 3 active mice"). Порог уточняется по тексту ошибки сервера (learn_recall_error).
 RECALL_THRESHOLD = int(os.environ.get("DATS_RECALL_THRESHOLD", "3"))
 RESPAWN_WAIT = 5
+MAX_RECALL_COINS = 1  # одну монету (15 очков) не жалко ради нового отряда из 5 мышей
 DEFAULT_INCOME = 8.0  # очков за ход, пока нет статистики
 
 
@@ -43,6 +44,7 @@ class Expedition:
     prev_ids: set[str] = field(default_factory=set)
     prev_pos: dict[str, Cell] = field(default_factory=dict)
     gone: int = 0  # мыши, покинувшие карту в этом походе (эвакуация или смерть)
+    dead: int = 0  # из них погибли (сообщает стратегия до update)
     recall_now: bool = False
     recall_threshold: int = RECALL_THRESHOLD
     recall_rejected_turn: int = -1  # после отказа сервера не просим отзыв в этом походе
@@ -78,13 +80,16 @@ class Expedition:
             return
 
         if not self.returning:
-            done = self.gone + sum(1 for m in w.mice if m.coins >= m.coin_capacity)
+            # Погибшие — не «готовы»: раньше 3 смерти из 5 включали возврат двух выживших за 400 клеток.
+            done = (self.gone - self.dead) + sum(1 for m in w.mice if m.coins >= m.coin_capacity)
+            depleted = len(w.mice) < self.recall_threshold and self.dead > 0
             age = w.turn - self.start_turn
             turns_left = round_turns - w.turn
             max_eta = max(eta.values(), default=0)
             if (
                 done >= RETURN_DONE_SHARE * max(1, self.initial)
                 or age >= MAX_EXPEDITION_TURNS
+                or depleted  # отряд выбит: выживших отзываем (если выгодно), новый отряд — 5 мышей
                 or turns_left <= max_eta + END_MARGIN
             ):
                 self.returning = True
@@ -104,8 +109,8 @@ class Expedition:
         max_eta = max(eta.values(), default=0)
         if round_turns - w.turn <= RESPAWN_WAIT + END_MARGIN + max(2 * max_eta, 20):
             return False
-        if any(m.coins > 0 for m in w.mice):
-            return False  # груз при отзыве сгорает — мышей с монетами не отзываем
+        if sum(m.coins for m in w.mice) > MAX_RECALL_COINS:
+            return False  # груз при отзыве сгорает — с заметным грузом не отзываем
         carried = sum(m.coins for m in w.mice) * 15 + len(w.mice)  # что потеряем
         lost_so_far = max(0, self.gone - self._evacuated_guess())
         penalty_extra = math.ceil(w_score_guess(w) * 0.005 * (lost_so_far + len(w.mice))) - math.ceil(
@@ -126,8 +131,11 @@ class Expedition:
         log.warning("Отзыв отклонён сервером (порог %d): %s", self.recall_threshold, text)
         return True
 
+    def note_death(self) -> None:
+        self.dead += 1
+
     def _evacuated_guess(self) -> int:
-        return self.gone  # без логов не отличаем смерть от эвакуации; уточнить по /api/logs
+        return self.gone - self.dead
 
     def income(self) -> float:
         if self.total_turns < 30 or self.total_coins_out == 0:
@@ -144,6 +152,7 @@ class Expedition:
         self.initial = len(w.mice)
         self.returning = False
         self.gone = 0
+        self.dead = 0
         xs = [m.pos[0] for m in w.mice]
         ys = [m.pos[1] for m in w.mice]
         spawn = (round(sum(xs) / len(xs)), round(sum(ys) / len(ys)))

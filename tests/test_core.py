@@ -300,3 +300,20 @@ def test_ball_out_of_view_is_tracked():
     w.update({"roundId": "g", "turnNo": 2, "cells": [[x, 0] for x in range(0, 6)], "walls": [], "traps": []})
     d = w.ball_danger()
     assert (8, 0) in d and (14, 0) in d
+
+
+def test_dead_mice_do_not_count_as_done():
+    from bot.expedition import Expedition
+    w = World()
+    mice = [{"id": str(i), "position": [i, 0], "hp": 100, "pocket": {}} for i in range(5)]
+    w.update({"roundId": "x", "turnNo": 1, "cells": [[i, 0] for i in range(10)], "mice": mice})
+    e = Expedition()
+    e.update(w, {}, 900)
+    # Погибли трое из пяти: это не повод идти домой вдвоём «как будто сдали»...
+    for _ in range(3):
+        e.note_death()
+    w.update({"roundId": "x", "turnNo": 2, "mice": mice[:2]})
+    e.update(w, {m["id"]: 300 for m in mice[:2]}, 900)
+    assert e.dead == 3 and e._evacuated_guess() == 0
+    # ...но отряд выбит (меньше порога отзыва) — фаза возврата, чтобы отозвать выживших.
+    assert e.returning

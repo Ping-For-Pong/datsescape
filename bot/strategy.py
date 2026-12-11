@@ -108,6 +108,7 @@ class Strategy:
                 log.info("Отозвана: мышь %s, монет %d", mid[:8], m.coins)
             elif mv.get("alive") is False or mv.get("reason") == "dead" or (not mv and m.hp <= 10):
                 self.stats["dead"] += 1
+                self.expedition.note_death()
                 self.stats["coins_lost"] += m.coins
                 log.info("Гибель: мышь %s в %s, потеряно монет %d", mid[:8], mv.get("position", m.pos), m.coins)
             else:
