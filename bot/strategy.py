@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 
 from .expedition import Expedition
 from .modes import RingRunner, ball_hunt, read_mode
@@ -34,6 +36,35 @@ class Strategy:
         self.mode = "normal"
         self.last_paths: dict[str, list[Cell]] = {}
         self.want_recall = False  # recall — общее поле запроса /api/move, не команда мыши
+
+    def warm_start(self, record_file: Path, round_id: str, before_turn: int) -> int:
+        """После перезапуска восстановить память о карте из записи текущего раунда.
+
+        Прогоняем записанные арены (стены, клетки, люки, входы в спавн) без принятия решений.
+        Возвращает число восстановленных ходов.
+        """
+        if not record_file.exists():
+            return 0
+        n = 0
+        with open(record_file, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                data = row.get("data")
+                if not isinstance(data, dict):
+                    continue
+                if row.get("kind") == "move":
+                    self.last_paths = {str(c["id"]): [tuple(p) for p in c["path"]]
+                                       for c in data.get("mice") or [] if c.get("path")}
+                elif row.get("kind") == "arena" and str(data.get("roundId")) == round_id \
+                        and int(data.get("turnNo", 0)) < before_turn:
+                    self.world.update(data)
+                    self.learn_from_moves(data)
+                    n += 1
+        self.last_paths = {}
+        return n
 
     def learn_from_moves(self, arena: dict) -> None:
         """Сервер сообщает, почему путь обрезан: запоминаем входы в спавн и стены."""

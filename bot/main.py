@@ -42,6 +42,13 @@ def run() -> None:
                 time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.2)) + 0.02))
                 continue
 
+            if last_turn is None and cfg.record_dir:
+                safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key[0])
+                restored = strategy.warm_start(cfg.record_dir / f"{safe}.jsonl", key[0], key[1])
+                if restored:
+                    log.info("Память о карте восстановлена из записи: %d ходов, ловушек %d",
+                             restored, len(strategy.world.traps))
+
             t0 = time.monotonic()
             commands = strategy.decide(arena)
             calc_ms = (time.monotonic() - t0) * 1000

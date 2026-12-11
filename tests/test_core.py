@@ -212,3 +212,15 @@ def test_hatch_from_moves_is_avoided():
     later = {**nxt, "turnNo": 140, "moves": []}
     st.decide(later)
     assert st.world.trap_active((12, 7))  # люк снова активен — путь через него запрещён
+
+
+def test_warm_start_restores_map(tmp_path):
+    rec = tmp_path / "r.jsonl"
+    rows = [{"kind": "arena", "data": {**ARENA, "turnNo": 100}},
+            {"kind": "arena", "data": {**ARENA, "turnNo": 101, "walls": [[50, 50]],
+                                       "moves": [{"mouseId": "x", "reason": "trap", "position": [11, 8]}]}},
+            {"kind": "arena", "data": {**ARENA, "turnNo": 125}}]
+    rec.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+    st = Strategy()
+    assert st.warm_start(rec, ARENA["roundId"], 125) == 2
+    assert (50, 50) in st.world.walls and (11, 8) in st.world.traps
