@@ -24,7 +24,7 @@ from .world import Cell, Mouse, World
 log = logging.getLogger(__name__)
 
 RETURN_DONE_SHARE = float(os.environ.get("DATS_RETURN_SHARE", "0.5"))
-MAX_EXPEDITION_TURNS = int(os.environ.get("DATS_MAX_EXPEDITION", "150"))
+MAX_EXPEDITION_TURNS = int(os.environ.get("DATS_MAX_EXPEDITION", "260"))
 END_MARGIN = 10  # запас ходов к концу раунда
 # Отзыв доступен, только если активных мышей СТРОГО МЕНЬШЕ порога (сервер: "recall needs fewer
 # than 3 active mice"). Порог уточняется по тексту ошибки сервера (learn_recall_error).
@@ -114,6 +114,18 @@ class Expedition:
             return False
         if sum(m.coins for m in w.mice) > MAX_RECALL_COINS:
             return False  # груз при отзыве сгорает — с заметным грузом не отзываем
+        # Не сбрасываем поход, если мышь уже глубоко пробилась к центру или выжила здоровая пара!
+        center = w.guess_exit()
+        if center is not None and w.spawn_points:
+            sx, sy = w.spawn_points[-1]
+            init_r = math.hypot(sx - center[0], sy - center[1])
+            if init_r >= 80.0:
+                deepest_r = min(math.hypot(m.pos[0] - center[0], m.pos[1] - center[1]) for m in w.mice)
+                healthy_cnt = sum(1 for m in w.mice if m.hp > 50 or m.cheese > 0)
+                if deepest_r < 0.78 * init_r and (healthy_cnt > 0 or sum(m.coins for m in w.mice) > 0):
+                    return False  # уже пробили >22% пути к центру и есть живой ресурс — дожимаем!
+                if len(w.mice) >= 2 and healthy_cnt >= 2:
+                    return False  # две здоровые мыши способны дойти, не теряем пробитый коридор
         carried = sum(m.coins for m in w.mice) * 15 + len(w.mice)  # что потеряем
         lost_so_far = max(0, self.gone - self._evacuated_guess())
         penalty_extra = math.ceil(w_score_guess(w) * 0.005 * (lost_so_far + len(w.mice))) - math.ceil(

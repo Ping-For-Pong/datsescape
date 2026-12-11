@@ -30,8 +30,13 @@ log = logging.getLogger("bot.strategy")
 ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
 HEAL_BELOW = 60  # лечимся заранее: с 50 HP любой люк (−50%) убивает
 LOW_HP = 50  # с таким HP и меньше мышь строго предпочитает проверенные клетки
-RISK_COST = 4.0  # цена непроверенной клетки для раненой мыши (проверенная = 1)
-FRESH_COST = 1.5  # то же для здоровой: отряд сам тянется по чужим и своим следам
+RISK_COST = 6.0  # цена непроверенной клетки для одиночной раненой мыши (проверенная = 1)
+FRESH_COST = 1.8  # цена непроверенной клетки для сапёра-первопроходца
+FOLLOWER_FRESH_COST = 12.0  # здоровые ведомые идут строго по trodden-следу сапёра
+WOUNDED_FRESH_COST = 40.0  # раненые/гружёные ведомые практически никогда не сходят с trodden
+PELOTON_SIZE = int(os.environ.get("DATS_PELOTON_SIZE", "5"))  # 5 мышей = 1 колонна (тест), 10 = 2 колонны (финал)
+ESCORT_MIN_DIST = 2  # минимальный зазор колонны за сапёром (избегаем коллизий в узком коридоре)
+ESCORT_MAX_DIST = 10  # максимальная дистанция эскорта позади сапёра
 TRAP_COOLDOWN_COST = 25.0  # штраф даже за временно выключенный люк
 ENEMY_ZONE_COST = 12.0  # усиленный штраф за проход рядом с врагом с готовым рывком
 STUCK_WINDOW = 10  # окно для детекта циклов (2–4 ходовых)
@@ -76,6 +81,8 @@ class Strategy:
         self._dead_cavities: set[Cell] = set()  # замкнутые неизвестные полости <25 клеток (никогда не станут больше)
         self._turned_last: set[str] = set()  # мыши, стоявшие в повороте на прошлом ходу
         self._ball_waits: dict[str, tuple[Cell, int]] = {}  # мышь -> (позиция, сколько ходов подряд ждёт шар)
+        self._sappers: dict[int, str] = {}  # номер колонны -> id текущего сапёра (гистерезис ротации)
+        self._sheltered_last: set[str] = set()  # раненые/гружёные ведомые в укрытии на trodden
         self._stats_round: str | None = None
         self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0}
         self._exit: tuple[Cell | None, Cell | None, dict[Cell, float]] = (None, None, {})
@@ -152,6 +159,8 @@ class Strategy:
             self._dead_cavities.clear()
             self._turned_last.clear()
             self._ball_waits.clear()
+            self._sappers.clear()
+            self._sheltered_last.clear()
         now = {m.id: m for m in w.mice}
         moves = {str(mv.get("mouseId")): mv for mv in arena.get("moves") or []}
         for mid, m in self._prev_mice.items():
@@ -240,6 +249,9 @@ class Strategy:
                 w.mark_trap(trap_pos, w.turn - 1)
                 if path and int(mv.get("requested", -1)) == len(path) and steps >= 1:
                     w.add_passable(path[:steps])
+                    if steps >= 2:
+                        for c in path[: steps - 1]:
+                            w.trodden.add(c)
                 continue
             if reason == "teleport":
                 if steps == 0:
@@ -256,6 +268,9 @@ class Strategy:
                             tp_path = dp
                     if tp_path and steps >= 1:
                         w.add_passable(tp_path[:steps])
+                        if steps >= 2:
+                            for c in tp_path[: steps - 1]:
+                                w.trodden.add(c)
                         w.mark_trap(tp_path[min(steps, len(tp_path)) - 1], w.turn - 1)
                 continue
             if path and int(mv.get("requested", -1)) == len(path):
@@ -270,13 +285,40 @@ class Strategy:
                 if reason == "collision" and steps < len(path):
                     self.temp_block[path[steps]] = w.turn + 2
                     self.targets.pop(str(mv.get("mouseId")), None)
+            elif mid in self.last_dash_paths and steps >= 1:
+                dp = self.last_dash_paths[mid]
+                if int(mv.get("requested", -1)) == len(dp):
+                    walked = dp[:steps]
+                    w.add_passable(walked)
+                    for c in walked:
+                        w.trodden.add(c)
             if not path or steps >= len(path) or reason not in ("spawn", "wall"):
                 continue
             if int(mv.get("requested", -1)) != len(path):
                 continue
             bad = path[steps]
             if reason == "spawn":
-                w.blocked.add(bad)
+                # Не замуровываем выход из СОБСТВЕННОГО спавна, когда мышь пытается шагнуть ОБРАТНО
+                # в сторону нашего спавна, пока внутри ещё есть союзники (баг Exp #1 в 18518)!
+                prev_m = self._prev_mice.get(mid)
+                cur_m = next((m for m in w.mice if m.id == mid), None)
+                prev_c = (
+                    path[steps - 1]
+                    if steps > 0
+                    else (prev_m.pos if prev_m is not None else (cur_m.pos if cur_m is not None else None))
+                )
+                sp = w.spawn_points[-1] if w.spawn_points else None
+                stepping_into_own_spawn = (
+                    sp is not None
+                    and prev_c is not None
+                    and manhattan(bad, sp) <= 8
+                    and manhattan(bad, sp) < manhattan(prev_c, sp)
+                    and any(m.id != mid and manhattan(m.pos, sp) <= 5 for m in w.mice)
+                )
+                if stepping_into_own_spawn:
+                    self.temp_block[bad] = w.turn + 2
+                else:
+                    w.blocked.add(bad)
             else:
                 w.add_wall(bad)
 
@@ -448,6 +490,37 @@ class Strategy:
         )
         return usable_fr, healthy, wounded
 
+    def _pick_sapper(
+        self, g_idx: int, grp: list[Mouse], pot: dict[Cell, float]
+    ) -> Mouse:
+        """Выбираем одного «сапёра»-первопроходца для колонны с автоматической ротацией.
+
+        Приоритет:
+        1) Мышь, способная пережить скрытый люк (hp > 50, либо сыр, либо кепка).
+        2) Не полный карман монет (гружёную 5/5 монетами мышь бережём на trodden!).
+        3) Меньше монет, больше HP/сыра/кепки и ближе к границе (с гистерезисом текущего сапёра).
+        """
+        prev_id = self._sappers.get(g_idx)
+
+        def score(m: Mouse) -> tuple[int, int, float]:
+            can_tank_trap = 1 if (m.hp > LOW_HP or m.cheese > 0 or m.has_cap) else 0
+            not_full = 1 if m.coins < m.coin_capacity else 0
+            dist_front = pot.get(m.pos, 9999.0)
+            keep_bonus = 25.0 if (m.id == prev_id and can_tank_trap and not_full) else 0.0
+            val = (
+                -m.coins * 35.0
+                + m.hp * 0.6
+                + m.cheese * 30.0
+                + (40.0 if m.has_cap else 0.0)
+                - dist_front * 0.8
+                + keep_bonus
+            )
+            return (can_tank_trap, not_full, val)
+
+        best = max(grp, key=score)
+        self._sappers[g_idx] = best.id
+        return best
+
     def _build_coordinated_fields(
         self,
         exit_cell: Cell | None,
@@ -459,81 +532,141 @@ class Strategy:
         reachable_exits: set[Cell],
         base_healthy: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]],
         base_wounded: tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
-    ) -> dict[str, tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]]:
-        """Координированное разделение отряда (Burgard et al.): пары мышей идут на разные ветки!
+    ) -> tuple[
+        dict[str, tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]],
+        set[str],
+        set[str],
+        dict[str, Cell],
+    ]:
+        """Колонна с ротацией сапёра (Peloton Convoy) + Бургард между колоннами (на финале из 10 мышей).
 
-        Мыши делятся стабильно (по отсортированному id) на пары по 2 (2 + 2 + 1).
-        Первая пара берёт лучшую ветку границы; для каждой следующей пары ветки в радиусе
-        SPREAD_RADIUS от уже занятых получают штраф SPREAD_PENALTY, заставляя пары расходиться
-        в разные проходы (например, по часовой и против часовой по кольцу).
-        Если проход к зоне выхода 5×5 уже открыт (reachable_exits) или мышь несёт полный карман —
-        идёт по прямому базовому полю.
+        * При отряде ≤6 мышей (тест: 5 мышей) — ОДНА единая колонна: 1 сапёр (100 HP, минимум монет)
+          пробивает неизвестные клетки, остальные 4 мыши идут строго по его проверенному trodden-следу!
+          Как только сапёр ловит люк (≤50 HP, 0 сыра) или набивает полный карман — роль мгновенно
+          переходит следующей здоровой мыши, а раненый/гружёный уходит в безопасный эскорт на trodden.
+        * При отряде 7–10 мышей (финал: 10 мышей) — ДВЕ самодостаточные колонны по 4–5 мышей,
+          разведённые по разным веткам плавным дисконтированием Бургарда.
+        * Когда проход до зоны выхода 5×5 открыт (reachable_exits) — все идут напрямую на эвакуацию.
         """
         w = self.world
         out: dict[str, tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]]] = {}
-        if reachable_exits or len(w.mice) <= 2 or len(usable_fr) <= 2:
+        sapper_ids: set[str] = set()
+        sheltered_ids: set[str] = set()
+        sapper_pos_map: dict[str, Cell] = {}
+
+        if reachable_exits or len(w.mice) <= 1:
             for m in w.mice:
                 out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
-            return out
+                if not reachable_exits:
+                    sapper_ids.add(m.id)
+            return out, sapper_ids, sheltered_ids, sapper_pos_map
 
         stable = sorted(w.mice, key=lambda m: m.id)
-        groups = [stable[i : i + 2] for i in range(0, len(stable), 2)]
+        if len(stable) <= PELOTON_SIZE + 1:
+            pelotons = [stable]
+        else:
+            n_pel = max(2, (len(stable) + PELOTON_SIZE - 1) // PELOTON_SIZE)
+            pelotons = [stable[i::n_pel] for i in range(n_pel)]
+
         taken_seeds: list[Cell] = []
         taken_set: set[Cell] = set()
+        trodden_allowed = trodden & allowed
 
-        def record_group_seeds(grp_mice: list[Mouse]) -> None:
-            for gm in grp_mice:
-                s = out[gm.id][2].get(gm.pos)
-                if s is not None and s not in taken_set:
-                    taken_set.add(s)
-                    taken_seeds.append(s)
-
-        for g_idx, grp in enumerate(groups):
+        for g_idx, grp in enumerate(pelotons):
             if g_idx == 0:
-                for m in grp:
-                    out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
-                record_group_seeds(grp)
-                continue
-
-            seeds = self._make_seeds(exit_cell, allowed, usable_fr, reachable_exits, penalized_centers=taken_seeds)
-            q_grp_h = {m.pos for m in grp if m.hp > LOW_HP}
-            q_grp_w = {m.pos for m in grp if m.hp <= LOW_HP}
-            grp_h = (
-                multi_source_dijkstra(
-                    seeds,
+                pel_seeds = self._make_seeds(exit_cell, allowed, usable_fr, reachable_exits)
+                pel_sapper_field = base_healthy
+            else:
+                pel_seeds = self._make_seeds(
+                    exit_cell, allowed, usable_fr, reachable_exits, penalized_centers=taken_seeds
+                )
+                pel_sapper_field = multi_source_dijkstra(
+                    pel_seeds,
                     allowed,
                     trodden,
                     trap_all,
                     fresh_cost=FRESH_COST,
                     trap_cost=TRAP_COOLDOWN_COST,
-                    query_cells=q_grp_h,
+                    query_cells={m.pos for m in grp},
                     soft_danger=soft_danger,
                 )
-                if q_grp_h
-                else base_healthy
-            )
-            grp_w = (
-                multi_source_dijkstra(
-                    seeds,
+
+            sapper = self._pick_sapper(g_idx, grp, pel_sapper_field[0])
+            sapper_ids.add(sapper.id)
+            sapper_healthy = sapper.hp > LOW_HP or sapper.cheese > 0 or sapper.has_cap
+            if sapper.hp <= LOW_HP and g_idx == 0 and base_wounded is not None:
+                out[sapper.id] = base_wounded
+            else:
+                out[sapper.id] = pel_sapper_field
+
+            # Запоминаем выбранную ветку сапёра для разведения второй колонны (финал 10 мышей).
+            s_seed = out[sapper.id][2].get(sapper.pos)
+            if s_seed is not None and s_seed not in taken_set:
+                taken_set.add(s_seed)
+                taken_seeds.append(s_seed)
+
+            followers = [m for m in grp if m.id != sapper.id]
+            for fm in followers:
+                sapper_pos_map[fm.id] = sapper.pos
+
+            sheltered_fol = [
+                fm
+                for fm in followers
+                if (fm.hp <= LOW_HP and fm.cheese == 0)
+                or (fm.coins >= fm.coin_capacity and sapper_healthy)
+            ]
+            healthy_fol = [fm for fm in followers if fm not in sheltered_fol]
+
+            # Здоровые ведомые идут строго по trodden-следу сапёра к той же границе (готовы к ротации!).
+            if healthy_fol:
+                fol_field = multi_source_dijkstra(
+                    pel_seeds,
                     allowed,
                     trodden,
                     trap_all,
-                    fresh_cost=RISK_COST,
+                    fresh_cost=FOLLOWER_FRESH_COST,
                     trap_cost=TRAP_COOLDOWN_COST,
-                    query_cells=q_grp_w,
+                    query_cells={fm.pos for fm in healthy_fol},
                     soft_danger=soft_danger,
                 )
-                if q_grp_w
-                else None
-            )
-            for m in grp:
-                if m.coins >= m.coin_capacity:
-                    # Полный карман — всегда кратчайшим путём без искусственного разброса.
-                    out[m.id] = base_wounded if (m.hp <= LOW_HP and base_wounded is not None) else base_healthy
+                for fm in healthy_fol:
+                    out[fm.id] = fol_field
+
+            # Раненые (≤50 HP, 0 сыра) и полные монет (5/5) держатся в безопасном эскорте на trodden за сапёром!
+            if sheltered_fol:
+                sx, sy = sapper.pos
+                escort_seeds: list[tuple[float, Cell]] = []
+                for c in trodden_allowed:
+                    d = abs(c[0] - sx) + abs(c[1] - sy)
+                    if ESCORT_MIN_DIST <= d <= ESCORT_MAX_DIST:
+                        # Предпочитаем держаться в ~4 клетках позади сапёра, не мешая ему в 1-клеточном проходе.
+                        escort_seeds.append((abs(d - 4) * 1.5 + d * 0.2, c))
+                if not escort_seeds:
+                    if trodden_allowed:
+                        nearest_tr = min(trodden_allowed, key=lambda c: abs(c[0] - sx) + abs(c[1] - sy))
+                        escort_seeds.append((0.0, nearest_tr))
+                    elif sapper.pos in allowed:
+                        escort_seeds.append((0.0, sapper.pos))
+                if escort_seeds:
+                    escort_field = multi_source_dijkstra(
+                        escort_seeds,
+                        allowed,
+                        trodden,
+                        trap_all,
+                        fresh_cost=WOUNDED_FRESH_COST,
+                        trap_cost=TRAP_COOLDOWN_COST,
+                        query_cells={fm.pos for fm in sheltered_fol},
+                        soft_danger=soft_danger,
+                    )
+                    for fm in sheltered_fol:
+                        out[fm.id] = escort_field
+                        sheltered_ids.add(fm.id)
                 else:
-                    out[m.id] = grp_w if (m.hp <= LOW_HP and grp_w is not None) else grp_h
-            record_group_seeds(grp)
-        return out
+                    for fm in sheltered_fol:
+                        out[fm.id] = base_wounded if base_wounded is not None else pel_sapper_field
+                        sheltered_ids.add(fm.id)
+
+        return out, sapper_ids, sheltered_ids, sapper_pos_map
 
     def _reachable_allowed(self, allowed: set[Cell]) -> set[Cell]:
         """Оставляем только связную компоненту карты, достижимую текущим отрядом.
@@ -604,10 +737,23 @@ class Strategy:
             al = self._reachable_allowed(al)
             return al, exit_cells & al
 
+        # Предохранитель от запирания в своём спавне: если мышь в первые 25 ходов похода всё ещё у спавна,
+        # принудительно снимаем любые ошибочные пометки w.blocked вокруг неё (фикс гибели в Exp #1 18518).
+        if w.spawn_points and self.expedition.number > 0:
+            age = w.turn - self.expedition.start_turn
+            if 5 <= age <= 25:
+                sp = w.spawn_points[-1]
+                for m in w.mice:
+                    if manhattan(m.pos, sp) <= 10:
+                        w.blocked -= {c for c in w.blocked if manhattan(c, m.pos) <= 8}
+
         allowed, reachable_exits = _build_allowed()
 
         # Проверяем, не зациклилась ли какая-то мышь в одной комнате (2–4-ходовый цикл или ≥16 ходов в ≤10×10).
+        # Мыши, намеренно стоящие в безопасном эскорте за сапёром, не считаются застрявшими.
         for m in w.mice:
+            if m.id in self._sheltered_last:
+                continue
             if self._record_and_check_stuck(m):
                 prev_t = self.targets.get(m.id)
                 centers_to_ignore = [m.pos]
@@ -644,7 +790,7 @@ class Strategy:
             )
             pot_h, nxt_h, src_h = healthy_field
 
-        mouse_fields = self._build_coordinated_fields(
+        mouse_fields, sapper_ids, sheltered_ids, sapper_pos_map = self._build_coordinated_fields(
             exit_cell,
             allowed,
             trodden,
@@ -655,6 +801,7 @@ class Strategy:
             healthy_field,
             wounded_field,
         )
+        self._sheltered_last = sheltered_ids
         self._ball_waits = {k: v for k, v in self._ball_waits.items() if k in alive}
 
         runner = self.ring.pick(w) if self.mode == "ring" else None
@@ -712,6 +859,9 @@ class Strategy:
                 cmd = self._decide_mouse(
                     m, field, danger, active_traps, trap_all, temp_blocked, enemy_zone, claimed, eta[m.id],
                     allowed, trodden, usable_fr, exit_cells, reachable_exits,
+                    is_sapper=(m.id in sapper_ids),
+                    is_sheltered=(m.id in sheltered_ids),
+                    sapper_pos=sapper_pos_map.get(m.id),
                 )
             if cmd:
                 if cmd.get("path"):
@@ -752,13 +902,21 @@ class Strategy:
         usable_fr: list[Cell],
         exit_cells: set[Cell],
         reachable_exits: set[Cell],
+        is_sapper: bool = True,
+        is_sheltered: bool = False,
+        sapper_pos: Cell | None = None,
     ) -> dict | None:
         w = self.world
         pot, nxt, src = field
         exit_cell = self._exit[0]
 
         turns_left = ROUND_TURNS - w.turn
-        fresh = RISK_COST if m.hp <= LOW_HP else FRESH_COST
+        if is_sheltered:
+            fresh = WOUNDED_FRESH_COST
+        elif not is_sapper and not reachable_exits:
+            fresh = FOLLOWER_FRESH_COST
+        else:
+            fresh = RISK_COST if m.hp <= LOW_HP else FRESH_COST
         cautious = m.coins >= 1 or m.hp <= 65
 
         def passable(c: Cell) -> bool:
@@ -779,7 +937,8 @@ class Strategy:
             return base
 
         # Быстрый локальный Дейкстра (радиус ~28 клеток, <0.5 мс) для добычи и коротких манёвров.
-        local_tree, local_dist = dijkstra_dist(m.pos, passable, local_cost, max_cost=LOCAL_LOOT_RADIUS * fresh)
+        max_local = max(LOCAL_LOOT_RADIUS * min(fresh, 6.0), 50.0)
+        local_tree, local_dist = dijkstra_dist(m.pos, passable, local_cost, max_cost=max_local)
 
         going_home = (
             self.expedition.returning
@@ -853,9 +1012,29 @@ class Strategy:
             cmd = self._follow_potential(
                 m, pot, nxt, src, exit_cell, danger, active_traps, temp_blocked, claimed,
                 allowed, trodden, trap_all, usable_fr, fresh, exit_cells, reachable_exits,
+                is_sapper=is_sapper, is_sheltered=is_sheltered, sapper_pos=sapper_pos,
             )
             if cmd is not None:
                 return cmd
+
+        # 3б. Если раненый/гружёный ведомый уже стоит на безопасной trodden-клетке вблизи сапёра —
+        # НЕ проваливаемся в шаги по неизвестности! Поворачиваемся вбок/назад, прикрывая тыл обзором 360°.
+        near_sapper = sapper_pos is not None and manhattan(m.pos, sapper_pos) <= ESCORT_MAX_DIST + 4
+        if is_sheltered and near_sapper and not reachable_exits and m.pos not in danger and m.pos not in active_traps:
+            from .world import VEC_TO_DIR
+
+            if sapper_pos is not None:
+                dx = m.pos[0] - sapper_pos[0]
+                dy = m.pos[1] - sapper_pos[1]
+                if abs(dx) >= abs(dy) and dx != 0:
+                    back_dir = VEC_TO_DIR.get((1 if dx > 0 else -1, 0), m.facing)
+                elif dy != 0:
+                    back_dir = VEC_TO_DIR.get((0, 1 if dy > 0 else -1), m.facing)
+                else:
+                    back_dir = m.facing
+            else:
+                back_dir = m.facing
+            return {"id": m.id, "facing": back_dir}
 
         # 4. Если рядом с выходом, но с пустым карманом — исследуем ближайшую границу вокруг центра.
         frontier_near = [c for c in self._frontier if local_dist.get(c, 0) > 0 and c not in claimed]
@@ -925,7 +1104,7 @@ class Strategy:
                 best_cell = c
 
         if m.coins < m.coin_capacity:
-            coin_det = 14.0 if going_home else 32.0
+            coin_det = 16.0 if going_home else 28.0
             for c, amt in w.coins.items():
                 take = min(amt, m.coin_capacity - m.coins)
                 evaluate(c, take * 15.0, coin_det)
@@ -936,9 +1115,9 @@ class Strategy:
                 if c in checked:
                     continue
                 if m.coins < m.coin_capacity:
-                    evaluate(c, 15.0, 9.0 if going_home else 22.0)
+                    evaluate(c, 15.0, 10.0 if going_home else 22.0)
                 elif needs_gear and not going_home:
-                    evaluate(c, 9.0, 12.0)
+                    evaluate(c, 10.0, 14.0)
             else:
                 have = (
                     (kind == "boots" and m.has_boots)
@@ -947,14 +1126,28 @@ class Strategy:
                     or (kind == "caps" and m.has_cap)
                 )
                 if not have:
-                    # Кепка защищает и от люков (−50 HP), и от шаров (−75..−150 HP) — высший приоритет среди вещей!
-                    val = 22.0 if kind == "caps" else 16.0
-                    det = (14.0 if going_home else 26.0) if kind == "caps" else (10.0 if going_home else 22.0)
+                    # Кепка спасает от люков и шаров, сапоги дают +40% скорости до центра!
+                    if kind == "caps":
+                        val, det = 36.0, (20.0 if going_home else 28.0)
+                    elif kind == "boots":
+                        val, det = 26.0, (16.0 if going_home else 26.0)
+                    elif kind == "belts":
+                        val, det = 22.0, (12.0 if going_home else 24.0)
+                    else:
+                        val, det = 20.0, (12.0 if going_home else 22.0)
                     evaluate(c, val, det)
 
         if m.cheese < m.cheese_capacity:
-            ch_val = 12.0 if m.cheese == 0 else 5.0
-            ch_det = 5.0 if going_home else (14.0 if m.cheese == 0 else 8.0)
+            # 1 сыр = +1 пережитый люк! В 18518 выживали только мыши с сыром — даём ему высший приоритет!
+            if m.hp <= HEAL_BELOW:
+                ch_val = 45.0
+                ch_det = 46.0  # допускаем даже 1 свежий шаг до сыра ради спасения раненой мыши
+            elif m.cheese == 0:
+                ch_val = 28.0
+                ch_det = 20.0 if going_home else 28.0
+            else:
+                ch_val = 20.0
+                ch_det = 14.0 if going_home else 22.0
             for c in w.cheese:
                 evaluate(c, ch_val, ch_det)
 
@@ -978,6 +1171,9 @@ class Strategy:
         fresh: float,
         exit_cells: set[Cell],
         reachable_exits: set[Cell],
+        is_sapper: bool = True,
+        is_sheltered: bool = False,
+        sapper_pos: Cell | None = None,
     ) -> dict | None:
         """Идём по глобальному полю потенциалов к выходу или лучшей границе + пробиваем неизвестность."""
         w = self.world
@@ -1005,6 +1201,15 @@ class Strategy:
 
         blocked_by_ball = False
         blocked_step: Cell | None = None
+        near_sapper = sapper_pos is not None and manhattan(m.pos, sapper_pos) <= ESCORT_MAX_DIST + 4
+        strict_trodden = (
+            is_sheltered
+            and near_sapper
+            and not reachable_exits
+            and m.hp <= LOW_HP
+            and m.cheese == 0
+            and m.pos in trodden
+        )
         while len(path) < m.speed:
             step = nxt.get(cur)
             if step is None or step in seen:
@@ -1014,6 +1219,12 @@ class Strategy:
                 # вместо того чтобы разворачиваться на 50 клеток назад!
                 blocked_by_ball = True
                 blocked_step = step
+                break
+            if strict_trodden and step not in trodden and step not in exit_cells:
+                # Раненая ведомая мышь на trodden не сходит на непроверенные клетки (защита от 2-го люка).
+                break
+            if not is_sapper and not reachable_exits and sapper_pos is not None and step == sapper_pos and m.pos not in danger:
+                # Не наступаем прямо на клетку сапёра — держим дистанцию колонны без коллизий.
                 break
             path.append(step)
             seen.add(step)
@@ -1061,9 +1272,15 @@ class Strategy:
         # Достигли seed-узла до исчерпания speed:
         # 1) Если это клетка зоны выхода 5×5 — останавливаемся ровно на ней (фаза 8 эвакуирует!).
         # 2) Если это непосещённая клетка в зоне поиска центра (зона выхода ещё не известна) — останавливаемся на ней.
-        # 3) Иначе это граница (frontier) — продолжаем шагать прямо в неизвестность к центру!
+        # 3) Шагать в неизвестность (unknown_cands) разрешено только сапёру (или если ведомый здоров и далеко от сапёра).
+        allow_unknown = (
+            bool(reachable_exits)
+            or is_sapper
+            or (not is_sheltered and (sapper_pos is None or manhattan(m.pos, sapper_pos) > 12))
+        )
         stop_here = (
             blocked_by_ball
+            or not allow_unknown
             or (cur in exit_cells and cur != m.pos)
             or (
                 not exit_cells

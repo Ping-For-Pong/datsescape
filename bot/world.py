@@ -318,6 +318,16 @@ class World:
                 out.add(nxt)
         return (x, y), d
 
+    def _roll_hits_unknown(self, pos: Cell, d: Cell, steps: int) -> int | None:
+        """Возвращает номер шага (1..steps), на котором шар встречает неизвестную клетку или стену."""
+        x, y = pos
+        for k in range(1, steps + 1):
+            nxt = (x + d[0], y + d[1])
+            if nxt in self.walls or nxt not in self.passable:
+                return k
+            x, y = nxt
+        return None
+
     def _update_ghost_balls(self, arena: dict[str, Any]) -> None:
         """Шар вне обзора не пропадает: он катится 6 клеток за ход от стены до стены (по реплеям).
         Запоминаем каждый увиденный шар и двигаем его сами, пока снова не увидим или не убедимся,
@@ -332,33 +342,65 @@ class World:
         ghosts = []
         for g in self.ghost_balls:
             dt = self.turn - g["turn"]
+            uncertain = bool(g.get("uncertain", False))
             if dt <= 0:
                 pos, d = g["pos"], g["dir"]
             else:
+                if self._roll_hits_unknown(g["pos"], g["dir"], BALL_SPEED * dt) is not None:
+                    uncertain = True
                 pos, d = self._roll(g["pos"], g["dir"], BALL_SPEED * dt)
             if any(abs(pos[0] - s_[0]) + abs(pos[1] - s_[1]) <= 2 * BALL_SPEED for s_, _ in seen):
                 continue  # это тот же шар, что виден сейчас
-            if pos in visible_cells:
+            if not uncertain and pos in visible_cells:
                 continue  # должны были увидеть — значит, модель ошиблась, забываем
             if self.turn - g["since"] > GHOST_BALL_TTL:
                 continue
-            ghosts.append({"pos": pos, "dir": d, "turn": self.turn, "since": g["since"]})
+            ghosts.append({
+                "pos": pos,
+                "dir": d,
+                "turn": self.turn,
+                "since": g["since"],
+                "uncertain": uncertain,
+                "anchor": g.get("anchor", g["pos"]),
+            })
         for pos, d in seen:
-            ghosts.append({"pos": pos, "dir": d, "turn": self.turn, "since": self.turn, "visible": True})
+            ghosts.append({
+                "pos": pos,
+                "dir": d,
+                "turn": self.turn,
+                "since": self.turn,
+                "visible": True,
+                "uncertain": False,
+                "anchor": pos,
+            })
         self.ghost_balls = ghosts
 
     def ball_danger(self, horizon: int = 1) -> set[Cell]:
         """Клетки, через которые прокатится шар за `horizon` ходов: видимые шары и просчитанные
         шары вне обзора. Шар катится 6 клеток за ход (DATS_BALL_SPEED) с отскоком от стен, в том
-        числе с active=false. Плюс клетка шара, соседи и запас на неточность модели.
+        числе с active=false. Если впереди неизвестная клетка, учитываем возможный отскок назад!
         """
         danger: set[Cell] = set()
         for g in self.ghost_balls:
             pos = g["pos"]
+            d = g["dir"]
             danger.add(pos)
             danger.update(neighbors(pos))
             margin = BALL_MARGIN if g.get("visible") else BALL_MARGIN + 2
-            self._roll(pos, g["dir"], BALL_SPEED * horizon + margin, danger)
+            self._roll(pos, d, BALL_SPEED * horizon + margin, danger)
+            # Если на дистанции хода впереди стена или неизвестная клетка (может оказаться стеной),
+            # шар способен отскочить и вернуться назад по той же линии (баг t=18 и t=301 в 18518).
+            hit_k = self._roll_hits_unknown(pos, d, BALL_SPEED * horizon)
+            if hit_k is not None:
+                back_steps = BALL_SPEED * horizon - 2 * (hit_k - 1) + 1
+                if back_steps > 0:
+                    self._roll(pos, (-d[0], -d[1]), back_steps, danger)
+            if g.get("uncertain") and self.turn - g["since"] <= 4:
+                # Шар недавно ушёл за неизвестную стену: держим опасной и обратную линию от последней точки.
+                anchor = g.get("anchor", pos)
+                danger.add(anchor)
+                self._roll(anchor, d, BALL_SPEED * horizon + margin, danger)
+                self._roll(anchor, (-d[0], -d[1]), BALL_SPEED * horizon + margin, danger)
         # Шары без направления (на всякий случай): крест вокруг.
         for b in self.balls:
             if isinstance(b, dict) and b.get("position") is not None and str(b.get("facing", "")) not in DIRS:

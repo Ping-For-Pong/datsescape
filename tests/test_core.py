@@ -551,30 +551,176 @@ def test_aggressive_two_mouse_focus_kill_on_zero_coin_enemy():
     assert len(cmds) == 2 and all(c.get("target") == "e1" for c in cmds)
 
 
-def test_coordinated_pairs_split_when_lead_mouse_wounded():
-    """Даже если первая мышь в паре 0 ранена (<=50 HP), её выбранная ветка всё равно
-    учитывается в дисконтировании Бургарда, и вторая пара уходит в противоположную ветку."""
-    cells = [[x, 0] for x in range(-20, 21)]
-    walls = [[x, -1] for x in range(-20, 21)] + [[x, 1] for x in range(-20, 21)]
+def test_wounded_mouse_sheltered_behind_healthy_sapper():
+    """Колонна с ротацией сапёра: раненая мышь (40 HP, 0 сыра) не лезет на непроверенные клетки,
+    а остаётся в безопасном эскорте на trodden позади здорового сапёра."""
+    cells = [[x, 0] for x in range(0, 21)]
+    walls = [[x, -1] for x in range(0, 21)] + [[x, 1] for x in range(0, 21)] + [[-1, 0]]
     arena = {
-        "roundId": "split_w",
+        "roundId": "convoy_w",
         "turnNo": 5,
+        "size": [200, 200],
         "cells": cells,
         "walls": walls,
         "mice": [
-            {"id": "m0", "position": [-2, 0], "speed": 5, "hp": 40, "facing": "up", "pocket": {}},
-            {"id": "m1", "position": [-1, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
-            {"id": "m2", "position": [0, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
-            {"id": "m3", "position": [1, 0], "speed": 5, "hp": 100, "facing": "up", "pocket": {}},
+            {"id": "m0", "position": [10, 0], "speed": 5, "hp": 40, "facing": "right", "pocket": {"coins": 3}},
+            {"id": "m1", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 0}},
+            {"id": "m2", "position": [12, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 0}},
         ],
     }
     st = Strategy()
-    st.world.round_id = "split_w"
-    st.world._circle = (0.0, 200.0, 220.0)
-    st.world._circle_turn = 5
+    st.world.round_id = "convoy_w"
+    # Проверенные клетки — только 0..14; дальше (15..20) — неразведанный пол с возможными люками.
+    for x in range(0, 15):
+        st.world.trodden.add((x, 0))
     cmds = {c["id"]: c for c in st.decide(arena)}
-    dirs = [cmds[f"m{i}"]["path"][-1][0] - (i - 2) for i in range(4)]
+    # Здоровый сапёр m1 (100 HP, 0 монет) пробивает вперёд (x >= 18),
+    # а раненая m0 (40 HP, 3 монеты) остаётся строго на trodden (x <= 14)!
+    assert cmds["m1"]["path"][-1][0] >= 18
+    if "path" in cmds["m0"]:
+        assert all(tuple(p) in st.world.trodden for p in cmds["m0"]["path"])
+    else:
+        assert "facing" in cmds["m0"]
+
+
+def test_ten_mouse_prod_squad_splits_into_two_pelotons():
+    """На финале (10 мышей) отряд делится на две колонны по 5 мышей (Бургард между колоннами)."""
+    cells = [[x, 20] for x in range(380, 443)]
+    walls = [[x, 19] for x in range(380, 443)] + [[x, 21] for x in range(380, 443)]
+    arena = {
+        "roundId": "prod10",
+        "turnNo": 1,
+        "size": [823, 823],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": f"m{i}", "position": [406 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
+            for i in range(10)
+        ],
+    }
+    cmds = {c["id"]: c for c in Strategy().decide(arena)}
+    dirs = [cmds[f"m{i}"]["path"][-1][0] - (406 + i) for i in range(10) if "path" in cmds[f"m{i}"]]
     assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
+
+
+def test_sapper_rotates_immediately_after_trap_hit():
+    """Как только сапёр наступает на люк (100 -> 50 HP, 0 сыра), роль сапёра мгновенно переходит
+    здоровой мыши позади него, а раненый сапёр уходит в эскорт."""
+    cells = [[x, 0] for x in range(0, 25)]
+    walls = [[x, -1] for x in range(0, 25)] + [[x, 1] for x in range(0, 25)] + [[-1, 0]]
+    st = Strategy()
+    a1 = {
+        "roundId": "rot",
+        "turnNo": 1,
+        "size": [200, 200],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "m1", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+            {"id": "m2", "position": [10, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+        ],
+    }
+    st.decide(a1)
+    assert st._sappers[0] == "m1"
+    # На следующем ходу m1 поймала люк (50 HP, 0 сыра) — сапёром мгновенно становится здоровая m2!
+    a2 = {
+        "roundId": "rot",
+        "turnNo": 2,
+        "size": [200, 200],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "m1", "position": [15, 0], "speed": 5, "hp": 50, "facing": "right", "pocket": {}},
+            {"id": "m2", "position": [13, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
+        ],
+    }
+    st.decide(a2)
+    assert st._sappers[0] == "m2"
+
+
+def test_ball_danger_includes_bounce_off_unknown_wall():
+    """Регрессия 18518 (t=18): шар [28, 385] летит вверх на неизвестную клетку [28, 384] —
+    учитываем возможный отскок вниз через [28, 388]."""
+    w = World()
+    w.update({
+        "roundId": "bb",
+        "turnNo": 17,
+        "cells": [[28, y] for y in range(385, 392)] + [[27, 388]],
+        "walls": [],
+        "traps": [{"position": [28, 385], "type": "ball", "facing": "up", "active": True}],
+    })
+    d = w.ball_danger()
+    assert (28, 388) in d
+
+
+def test_wounded_mouse_prioritizes_cheese_over_coin():
+    """Раненая мышь (50 HP, 0 сыра) при равном расстоянии выбирает сыр, а не монету."""
+    cells = [[x, 5] for x in range(0, 11)]
+    arena = {
+        "roundId": "ch_prio",
+        "turnNo": 1,
+        "cells": cells,
+        "walls": [],
+        "coins": [[1, 5, 1]],
+        "cheese": [[9, 5, 1]],
+        "mice": [{"id": "m1", "position": [5, 5], "speed": 5, "hp": 50, "pocket": {"coins": 0, "cheese": 0}}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1] == [9, 5]
+
+
+def test_no_recall_after_deep_inward_penetration():
+    """Регрессия Exp #9 18518: не отзываем отряд, если выжившая здоровая мышь уже пробила >25% пути к центру."""
+    from bot.expedition import Expedition
+    w = World()
+    w.update({
+        "roundId": "deep",
+        "turnNo": 1,
+        "size": [823, 823],
+        "cells": [[800, 411]],
+        "mice": [{"id": f"m{i}", "position": [800, 411], "hp": 100, "pocket": {}} for i in range(5)],
+    })
+    e = Expedition()
+    e.update(w, {f"m{i}": 100.0 for i in range(5)}, 900)
+    for _ in range(4):
+        e.note_death()
+    w.update({
+        "roundId": "deep",
+        "turnNo": 80,
+        "size": [823, 823],
+        "cells": [[680, 411]],
+        "mice": [{"id": "m0", "position": [680, 411], "hp": 100, "pocket": {"coins": 0}}],
+    })
+    e.update(w, {"m0": 80.0}, 900)
+    assert not e.recall_now
+
+
+def test_own_spawn_exit_not_permanently_blocked_while_teammate_inside():
+    """Регрессия Exp #1 18518: пока союзник ещё внутри нашего спавна, reason=spawn
+    при шаге снаружи не замуровывает выход в w.blocked."""
+    st = Strategy()
+    a1 = {
+        "roundId": "sp1",
+        "turnNo": 1,
+        "size": [823, 823],
+        "cells": [[x, 398] for x in range(12, 18)],
+        "walls": [],
+        "mice": [
+            {"id": "out", "position": [16, 398], "speed": 5, "hp": 100, "pocket": {}},
+            {"id": "in1", "position": [13, 398], "speed": 5, "hp": 100, "pocket": {}},
+        ],
+    }
+    st.world.update(a1)
+    st.expedition.update(st.world, {}, 900)
+    st.world.spawn_points = [(13, 398)]
+    st.last_paths["out"] = [(15, 398)]
+    a2 = {
+        **a1,
+        "turnNo": 2,
+        "moves": [{"mouseId": "out", "steps": 0, "requested": 1, "reason": "spawn"}],
+    }
+    st.decide(a2)
+    assert (15, 398) not in st.world.blocked
 
 
 def test_dead_cavity_not_permanently_cached_across_temp_blocked():
