@@ -2,70 +2,305 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>DatsEscape — просмотр реплея</title>
+<title>DatsEscape — визуализация раунда</title>
 <style>
-  body { margin: 0; font: 14px system-ui, sans-serif; background: #111; color: #ddd; display: flex; height: 100vh; }
-  #side { width: 280px; padding: 12px; box-sizing: border-box; overflow: auto; border-right: 1px solid #333; }
-  #wrap { flex: 1; position: relative; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
-  input[type=range] { width: 100%; }
-  pre { white-space: pre-wrap; font-size: 12px; }
+  :root { --bg:#0e1116; --panel:#151a21; --line:#262d38; --text:#d7dce4; --muted:#8a94a3; --ours:#3ddc84; --enemy:#ff5c5c; --coin:#ffd23f; --ball:#b36bff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.4 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); display:flex; height:100vh; overflow:hidden; }
+  #side { width:300px; padding:12px 14px; overflow:auto; border-right:1px solid var(--line); background:var(--panel); }
+  #wrap { flex:1; position:relative; cursor:grab; }
+  #wrap.drag { cursor:grabbing; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  h1 { font-size:15px; margin:0 0 8px; }
+  h2 { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:14px 0 6px; font-weight:600; }
+  select, button { background:#1d242e; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font:inherit; }
+  button:hover { border-color:#3a4554; }
+  input[type=range] { width:100%; }
+  .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .big { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .stat { background:#1a2029; border:1px solid var(--line); border-radius:8px; padding:6px 8px; }
+  .stat .lbl { color:var(--muted); font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  td, th { padding:2px 4px; text-align:right; } th { color:var(--muted); font-weight:500; font-size:11px; }
+  td:first-child, th:first-child { text-align:left; }
+  .ev { font-size:12px; color:var(--muted); } .ev b { color:var(--text); font-weight:500; }
+  .legend { display:grid; grid-template-columns:auto 1fr; gap:3px 8px; align-items:center; font-size:12px; color:var(--muted); }
+  .sw { width:12px; height:12px; border-radius:3px; display:inline-block; }
+  #hud { position:absolute; left:10px; bottom:8px; color:var(--muted); font-size:12px; pointer-events:none; }
+  .live-on { color:var(--ours); }
 </style>
 </head>
 <body>
 <div id="side">
-  <p><b>Реплей</b> — файл <code>records/&lt;roundId&gt;.jsonl</code></p>
-  <input type="file" id="file" accept=".jsonl">
-  <p>Ход: <span id="turn">–</span></p>
+  <h1>DatsEscape — раунд</h1>
+  <div class="row"><select id="round"></select> <label><input type="checkbox" id="live" checked> <span id="liveLbl">живой</span></label></div>
+  <div class="row"><span>Ход <b id="turn">–</b></span> <span class="ev" id="frameInfo"></span></div>
   <input type="range" id="slider" min="0" max="0" value="0">
-  <p><button id="play">▶ / ⏸</button> <label><input type="checkbox" id="accum" checked> копить карту</label></p>
-  <pre id="info"></pre>
+  <div class="row">
+    <button id="play">▶</button>
+    <select id="speed"><option value="200">×1</option><option value="60" selected>×3</option><option value="20">×10</option></select>
+    <button id="fitMice">К мышам</button><button id="fitAll">Вся карта</button>
+  </div>
+  <div class="row"><label><input type="checkbox" id="follow" checked> следить за мышами</label> <label><input type="checkbox" id="trails" checked> следы</label></div>
+
+  <h2>Счёт раунда</h2>
+  <div class="stats">
+    <div class="stat"><div class="lbl">сдано монет</div><div class="big" id="sDelivered">0</div></div>
+    <div class="stat"><div class="lbl">эвакуировано</div><div class="big" id="sEvac">0</div></div>
+    <div class="stat"><div class="lbl">потеряно монет</div><div class="big" id="sLost">0</div></div>
+    <div class="stat"><div class="lbl">погибло</div><div class="big" id="sDead">0</div></div>
+  </div>
+  <div class="ev" id="causes" style="margin-top:6px"></div>
+
+  <h2>Мыши</h2>
+  <table><thead><tr><th>id</th><th>HP</th><th>монет</th><th>до центра</th></tr></thead><tbody id="mice"></tbody></table>
+
+  <h2>События</h2>
+  <div id="events"></div>
+
+  <h2>Обозначения</h2>
+  <div class="legend">
+    <span class="sw" style="background:var(--ours)"></span>наши мыши (кольцо — HP)
+    <span class="sw" style="background:var(--enemy)"></span>враги и их следы
+    <span class="sw" style="background:var(--coin)"></span>монеты
+    <span class="sw" style="background:#ff9f43"></span>сыр
+    <span class="sw" style="background:var(--ball)"></span>шар и куда покатится (6 кл.)
+    <span class="sw" style="background:#ff3b3b;border-radius:0"></span>люк (×) / гибель (☠)
+    <span class="sw" style="background:#3f5f86"></span>видно сейчас
+    <span class="sw" style="background:#8a8f99"></span>стена
+    <span class="sw" style="border:2px dashed #6fb3ff;background:none"></span>центр (выход), оценка бота
+  </div>
+  <p class="ev">Колесо — масштаб, перетаскивание — сдвиг. Сервер: <code>python -m tools.viz_server</code></p>
 </div>
-<div id="wrap"><canvas id="cv"></canvas></div>
+<div id="wrap"><canvas id="cv"></canvas><div id="hud"></div></div>
 <script>
-// Заготовка (issue «Визуализатор реплеев»). Цвета: стены серые, клетки тёмные,
-// наши мыши зелёные, враги красные, монеты жёлтые, сыр оранжевый, шары фиолетовые.
-const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-let frames = [], timer = null;
+const N = 1024;                       // размер сетки карты (карта ~910×910)
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+const base = document.createElement('canvas'); base.width = base.height = N;
+const bctx = base.getContext('2d'); const img = bctx.createImageData(N, N);
 
-document.getElementById('file').onchange = async e => {
-  const text = await e.target.files[0].text();
-  frames = text.split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(r => r.kind === 'arena').map(r => r.data);
-  const s = document.getElementById('slider'); s.max = frames.length - 1; s.value = 0; draw(0);
-};
-document.getElementById('slider').oninput = e => draw(+e.target.value);
-document.getElementById('play').onclick = () => {
-  if (timer) { clearInterval(timer); timer = null; return; }
-  timer = setInterval(() => { const s = document.getElementById('slider'); if (+s.value >= +s.max) return; s.value = +s.value + 1; draw(+s.value); }, 100);
-};
+let R = null;                         // состояние текущего раунда
+let view = { s: 1, x: 0, y: 0 };      // экран = (мир - x) * s
+let cur = 0, timer = null, dragging = null, baseFrame = -1, userMoved = false;
 
-function draw(i) {
-  const f = frames[i]; if (!f) return;
-  document.getElementById('turn').textContent = `${f.turnNo} (кадр ${i + 1}/${frames.length})`;
-  const accum = document.getElementById('accum').checked;
-  const cells = new Set(), walls = new Set();
-  for (let k = accum ? 0 : i; k <= i; k++) {
-    (frames[k].cells || []).forEach(c => cells.add(c[0] + ',' + c[1]));
-    (frames[k].walls || []).forEach(c => walls.add(c[0] + ',' + c[1]));
-  }
-  const pts = [...cells, ...walls].map(s => s.split(',').map(Number));
-  (f.mice || []).forEach(m => pts.push(m.position));
-  if (!pts.length) return;
-  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-  const minX = Math.min(...xs), minY = Math.min(...ys), w = Math.max(...xs) - minX + 1, h = Math.max(...ys) - minY + 1;
-  cv.width = cv.clientWidth; cv.height = cv.clientHeight;
-  const sz = Math.max(1, Math.min(cv.width / w, cv.height / h));
-  const px = (x, y, col) => { ctx.fillStyle = col; ctx.fillRect((x - minX) * sz, (y - minY) * sz, Math.ceil(sz), Math.ceil(sz)); };
-  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
-  cells.forEach(s => { const [x, y] = s.split(',').map(Number); px(x, y, '#2a2a2a'); });
-  walls.forEach(s => { const [x, y] = s.split(',').map(Number); px(x, y, '#777'); });
-  (f.coins || []).forEach(c => px(c[0], c[1], '#ffd400'));
-  (f.cheese || []).forEach(c => px(c[0], c[1], '#ff9a00'));
-  (f.traps || []).forEach(t => { const p = t.position || t; px(p[0], p[1], '#c050ff'); });
-  (f.enemy || []).forEach(m => px(m.position[0], m.position[1], '#ff3b3b'));
-  (f.mice || []).forEach(m => px(m.position[0], m.position[1], '#3bff6a'));
-  document.getElementById('info').textContent = (f.mice || []).map(m => `${m.id.slice(0, 8)} hp=${m.hp} ${JSON.stringify(m.pocket || {})}`).join('\n');
+function newRound(id) {
+  return { id, offset: 0, frames: [], firstCell: new Int32Array(N * N).fill(-1), firstWall: new Int32Array(N * N).fill(-1),
+           trails: {}, deaths: [], evacs: [], hatches: [], stats: [], prev: {}, center: null, tail: '' };
 }
+const inGrid = (x, y) => x >= 0 && y >= 0 && x < N && y < N;
+
+// ---------- приём данных ----------
+function ingest(f) {
+  const i = R.frames.length; R.frames.push(f);
+  for (const c of f.cells || []) if (inGrid(c[0], c[1]) && R.firstCell[c[1] * N + c[0]] < 0) R.firstCell[c[1] * N + c[0]] = i;
+  for (const c of f.walls || []) if (inGrid(c[0], c[1]) && R.firstWall[c[1] * N + c[0]] < 0) R.firstWall[c[1] * N + c[0]] = i;
+  const mice = {}; for (const m of f.mice || []) mice[m.id] = m;
+  const moves = {}; for (const m of f.moves || []) moves[m.mouseId] = m;
+  const ballHit = new Set((f.trapEvents || []).filter(e => e.type === 'ball').map(e => e.mouseId));
+  for (const m of f.moves || []) if (m.reason === 'trap' && !ballHit.has(m.mouseId) && m.position) R.hatches.push({ i, p: m.position });
+  const last = R.stats.length ? R.stats[R.stats.length - 1] : { delivered: 0, evac: 0, lost: 0, dead: 0, causes: {} };
+  const st = { ...last, causes: { ...last.causes } };
+  for (const [id, m] of Object.entries(R.prev)) {
+    if (mice[id]) continue;
+    const mv = moves[id] || {}; const coins = (m.pocket || {}).coins || 0;
+    if (mv.reason === 'recalled') { st.causes['отзыв'] = (st.causes['отзыв'] || 0) + 1; R.deaths.push({ i, p: m.position, cause: 'отзыв', coins, id }); }
+    else if (mv.alive === false || mv.reason === 'dead' || (!f.moves?.some(x => x.mouseId === id) && m.hp <= 10)) {
+      const cause = ballHit.has(id) ? 'шар' : ({ trap: 'люк', spawn: 'спавн', collision: 'спавн' }[mv.reason] || 'враг/др.');
+      st.dead++; st.lost += coins; st.causes[cause] = (st.causes[cause] || 0) + 1;
+      R.deaths.push({ i, p: mv.position || m.position, cause, coins, id });
+    } else { st.evac++; st.delivered += coins; R.evacs.push({ i, p: mv.position || m.position, coins, id }); }
+  }
+  R.stats.push(st);
+  for (const m of f.mice || []) (R.trails[m.id] ||= []).push([i, m.position[0], m.position[1]]);
+  R.prev = mice;
+}
+
+async function poll() {
+  if (!R) return;
+  const id = R.id;
+  try {
+    const r = await fetch(`/api/chunk?round=${encodeURIComponent(id)}&from=${R.offset}`);
+    if (!r.ok || !R || R.id !== id) return;
+    const text = await r.text(); R.offset = +r.headers.get('X-Next');
+    const was = R.frames.length;
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try { const row = JSON.parse(line); if (row.kind === 'arena' && row.data) ingest(row.data); } catch (e) {}
+    }
+    if (R.frames.length !== was) {
+      const s = $('slider'); s.max = R.frames.length - 1;
+      if ($('live').checked || was === 0) { cur = R.frames.length - 1; s.value = cur; }
+      if (was === 0) refreshCenter();
+      render();
+    }
+  } catch (e) { $('liveLbl').textContent = 'нет связи'; return; }
+  $('liveLbl').textContent = 'живой'; $('liveLbl').className = $('live').checked ? 'live-on' : '';
+}
+async function refreshCenter() {
+  if (!R) return; const id = R.id;
+  try { const c = await (await fetch(`/api/center?round=${encodeURIComponent(id)}`)).json(); if (R && R.id === id) { R.center = c; render(); } } catch (e) {}
+}
+async function loadRounds(select) {
+  const list = await (await fetch('/api/rounds')).json();
+  const sel = $('round'); const keep = sel.value;
+  sel.innerHTML = list.map(r => `<option value="${r.round}">${r.round} · ${(r.size / 1e6).toFixed(1)} МБ</option>`).join('');
+  if (select) sel.value = select; else if (keep && list.some(r => r.round === keep)) sel.value = keep;
+  return list;
+}
+async function openRound(id) {
+  R = newRound(id); cur = 0; baseFrame = -1; userMoved = false; await poll(); fit('mice');
+}
+
+// ---------- отрисовка ----------
+function drawBase(i) {
+  if (baseFrame === i) return; baseFrame = i;
+  const d = img.data, f = R.frames[i];
+  const vis = new Uint8Array(N * N); for (const c of f.cells || []) if (inGrid(c[0], c[1])) vis[c[1] * N + c[0]] = 1;
+  for (let k = 0, p = 0; k < N * N; k++, p += 4) {
+    const w = R.firstWall[k], c = R.firstCell[k];
+    let r = 14, g = 17, b = 22;
+    if (w >= 0 && w <= i) { r = 138; g = 143; b = 153; }
+    else if (vis[k]) { r = 63; g = 95; b = 134; }
+    else if (c >= 0 && c <= i) { r = 36; g = 43; b = 53; }
+    d[p] = r; d[p + 1] = g; d[p + 2] = b; d[p + 3] = 255;
+  }
+  bctx.putImageData(img, 0, 0);
+}
+const W2S = (x, y) => [(x + .5 - view.x) * view.s, (y + .5 - view.y) * view.s];
+const DIR = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+
+function render() {
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.fillStyle = '#0e1116'; ctx.fillRect(0, 0, W, H);
+  if (!R || !R.frames.length) { ctx.fillStyle = '#8a94a3'; ctx.fillText('нет данных', 20, 30); return; }
+  const i = Math.min(cur, R.frames.length - 1), f = R.frames[i];
+  if ($('follow').checked && !userMoved) fit('mice', true);
+  drawBase(i);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(base, -view.x * view.s, -view.y * view.s, N * view.s, N * view.s);
+  const s = view.s, rad = Math.max(2, s * .45);
+
+  // центр
+  if (R.center) {
+    const [cx, cy] = W2S(R.center[0], R.center[1]);
+    ctx.strokeStyle = '#6fb3ff'; ctx.setLineDash([6, 5]); ctx.lineWidth = 1.5;
+    if (R.center[2]) { ctx.beginPath(); ctx.arc(cx, cy, R.center[2] * s, 0, 7); ctx.stroke(); }
+    ctx.beginPath(); ctx.arc(cx, cy, Math.max(8, 4 * s), 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(cx - 12, cy); ctx.lineTo(cx + 12, cy); ctx.moveTo(cx, cy - 12); ctx.lineTo(cx, cy + 12); ctx.stroke();
+  }
+  // люки
+  ctx.strokeStyle = '#ff3b3b'; ctx.lineWidth = Math.max(1.5, s * .15);
+  for (const h of R.hatches) if (h.i <= i) { const [x, y] = W2S(h.p[0], h.p[1]); const r = Math.max(3, s * .4);
+    ctx.beginPath(); ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r); ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r); ctx.stroke(); }
+  // монеты, сыр
+  const dot = (c, col, k) => { const [x, y] = W2S(c[0], c[1]); ctx.fillStyle = col; ctx.fillRect(x - rad * k, y - rad * k, 2 * rad * k, 2 * rad * k); };
+  for (const c of f.coins || []) dot(c, '#ffd23f', .8);
+  for (const c of f.cheese || []) dot(c, '#ff9f43', .8);
+  // следы наших мышей
+  if ($('trails').checked) {
+    ctx.lineWidth = Math.max(1, s * .25); ctx.strokeStyle = 'rgba(61,220,132,.35)';
+    for (const tr of Object.values(R.trails)) { ctx.beginPath(); let started = false;
+      let lx = 0, ly = 0; for (const [k, x, y] of tr) { if (k > i) break; if (k < i - 150) continue; const [px, py] = W2S(x, y);
+        // id мышей повторяются в новых отрядах: большой скачок — новый след
+        (started && Math.abs(x - lx) + Math.abs(y - ly) <= 12) ? ctx.lineTo(px, py) : ctx.moveTo(px, py); started = true; lx = x; ly = y; }
+      ctx.stroke(); }
+  }
+  // враги
+  for (const e of f.enemy || []) {
+    ctx.strokeStyle = 'rgba(255,92,92,.5)'; ctx.lineWidth = Math.max(1, s * .2); ctx.beginPath();
+    (e.walked || []).forEach((c, k) => { const [x, y] = W2S(c[0], c[1]); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+    const [x, y] = W2S(e.position[0], e.position[1]); ctx.fillStyle = '#ff5c5c'; ctx.beginPath(); ctx.arc(x, y, rad * 1.1, 0, 7); ctx.fill();
+  }
+  // шары
+  for (const b of f.traps || []) {
+    if (b.type && b.type !== 'ball') continue;
+    const [x, y] = W2S(b.position[0], b.position[1]); const d = DIR[b.facing];
+    ctx.fillStyle = b.active === false ? 'rgba(179,107,255,.6)' : '#b36bff'; ctx.beginPath(); ctx.arc(x, y, rad * 1.2, 0, 7); ctx.fill();
+    if (d) { ctx.strokeStyle = '#b36bff'; ctx.lineWidth = Math.max(1.5, s * .3); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + d[0] * 6 * s, y + d[1] * 6 * s); ctx.stroke(); }
+  }
+  // гибели и эвакуации
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const dd of R.deaths) if (dd.i <= i && dd.i > i - 300) { const [x, y] = W2S(dd.p[0], dd.p[1]);
+    ctx.font = `${Math.max(12, s * 1.4)}px sans-serif`; ctx.fillStyle = dd.cause === 'отзыв' ? '#8a94a3' : '#ff3b3b'; ctx.fillText(dd.cause === 'отзыв' ? '↺' : '☠', x, y); }
+  for (const ev of R.evacs) if (ev.i <= i) { const [x, y] = W2S(ev.p[0], ev.p[1]); ctx.font = `${Math.max(14, s * 1.6)}px sans-serif`; ctx.fillStyle = '#3ddc84'; ctx.fillText('★', x, y); }
+  // наши мыши
+  for (const m of f.mice || []) {
+    const [x, y] = W2S(m.position[0], m.position[1]); const r = Math.max(4, s * .7);
+    ctx.fillStyle = '#3ddc84'; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.strokeStyle = m.hp > 60 ? '#e8fff1' : m.hp > 30 ? '#ffb347' : '#ff3b3b'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(x, y, r + 3, -Math.PI / 2, -Math.PI / 2 + 2 * Math.PI * Math.max(0, m.hp) / 100); ctx.stroke();
+    const d = DIR[m.facing]; if (d) { ctx.strokeStyle = '#0e1116'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + d[0] * r, y + d[1] * r); ctx.stroke(); }
+    const coins = (m.pocket || {}).coins || 0;
+    ctx.font = '600 11px system-ui'; ctx.fillStyle = '#e8fff1'; ctx.textAlign = 'left';
+    ctx.fillText(`${Math.round(m.hp)}♥${coins ? ' ' + coins + '●' : ''}`, x + r + 5, y - r - 2); ctx.textAlign = 'center';
+  }
+  panel(i);
+}
+
+function dist(p) { return R.center ? Math.hypot(p[0] - R.center[0], p[1] - R.center[1]) : null; }
+function panel(i) {
+  const f = R.frames[i], st = R.stats[i];
+  $('turn').textContent = f.turnNo; $('frameInfo').textContent = `кадр ${i + 1}/${R.frames.length}`;
+  $('sDelivered').textContent = st.delivered; $('sEvac').textContent = st.evac; $('sLost').textContent = st.lost; $('sDead').textContent = st.dead;
+  $('causes').textContent = Object.entries(st.causes).map(([k, v]) => `${k}: ${v}`).join(' · ');
+  $('mice').innerHTML = (f.mice || []).map(m => { const d = dist(m.position);
+    return `<tr><td>${m.id.slice(0, 6)}</td><td style="color:${m.hp > 60 ? 'inherit' : m.hp > 30 ? '#ffb347' : '#ff5c5c'}">${Math.round(m.hp)}</td><td>${(m.pocket || {}).coins || 0}</td><td>${d == null ? '–' : Math.round(d)}</td></tr>`; }).join('') || '<tr><td colspan="4" class="ev">нет мышей на карте</td></tr>';
+  const evs = [...R.deaths.map(d => ({ ...d, kind: d.cause === 'отзыв' ? 'отзыв' : 'гибель' })), ...R.evacs.map(e => ({ ...e, kind: 'эвакуация' }))]
+    .filter(e => e.i <= i).sort((a, b) => b.i - a.i).slice(0, 12);
+  $('events').innerHTML = evs.map(e => `<div class="ev">ход ${R.frames[e.i].turnNo}: <b>${e.kind}</b> ${e.id.slice(0, 6)}${e.cause && e.kind === 'гибель' ? ' (' + e.cause + ')' : ''}${e.coins ? ', монет ' + e.coins : ''}</div>`).join('') || '<div class="ev">пока ничего</div>';
+  $('hud').textContent = `масштаб ${view.s.toFixed(2)} · ${R.id}`;
+}
+
+function fit(what, quiet) {
+  if (!R || !R.frames.length) return;
+  const f = R.frames[Math.min(cur, R.frames.length - 1)];
+  let pts = what === 'mice' ? (f.mice || []).map(m => m.position) : [];
+  if (!pts.length) { pts = []; for (let k = 0; k < N * N; k += 97) if (R.firstCell[k] >= 0) pts.push([k % N, (k / N) | 0]); if (R.center) pts.push(R.center); }
+  if (!pts.length) return;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of pts) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+  const pad = what === 'mice' ? 30 : 10; x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+  const W = cv.clientWidth, H = cv.clientHeight; const s = Math.min(W / (x1 - x0), H / (y1 - y0), 14);
+  view = { s, x: (x0 + x1) / 2 - W / s / 2, y: (y0 + y1) / 2 - H / s / 2 };
+  if (!quiet) { userMoved = false; render(); }
+}
+
+// ---------- управление ----------
+$('slider').oninput = e => { cur = +e.target.value; $('live').checked = cur === R.frames.length - 1; render(); };
+$('play').onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $('play').textContent = '▶'; return; }
+  $('live').checked = false; $('play').textContent = '⏸';
+  if (cur >= R.frames.length - 1) cur = 0;
+  timer = setInterval(() => { if (cur >= R.frames.length - 1) { $('play').click(); return; } cur++; $('slider').value = cur; render(); }, +$('speed').value);
+};
+$('speed').onchange = () => { if (timer) { $('play').click(); $('play').click(); } };
+$('fitMice').onclick = () => fit('mice'); $('fitAll').onclick = () => { $('follow').checked = false; fit('all'); };
+$('follow').onchange = () => { userMoved = false; render(); }; $('trails').onchange = render;
+$('live').onchange = () => { if ($('live').checked && R) { cur = R.frames.length - 1; $('slider').value = cur; render(); } };
+$('round').onchange = () => { $('live').checked = false; openRound($('round').value); };
+const wrap = $('wrap');
+wrap.addEventListener('wheel', e => { e.preventDefault(); const r = cv.getBoundingClientRect(); const mx = e.clientX - r.left, my = e.clientY - r.top;
+  const wx = mx / view.s + view.x, wy = my / view.s + view.y; view.s = Math.min(40, Math.max(.3, view.s * Math.exp(-e.deltaY * .0015)));
+  view.x = wx - mx / view.s; view.y = wy - my / view.s; userMoved = true; render(); }, { passive: false });
+wrap.onmousedown = e => { dragging = [e.clientX, e.clientY, view.x, view.y]; wrap.classList.add('drag'); };
+onmousemove = e => { if (!dragging) return; view.x = dragging[2] - (e.clientX - dragging[0]) / view.s; view.y = dragging[3] - (e.clientY - dragging[1]) / view.s; userMoved = true; render(); };
+onmouseup = () => { dragging = null; wrap.classList.remove('drag'); };
+onresize = render;
+
+(async () => {
+  const list = await loadRounds();
+  if (list.length) await openRound(list[0].round);
+  setInterval(async () => {
+    if (!$('live').checked) return;
+    const l = await loadRounds();
+    if (l.length && R && l[0].round !== R.id) { $('round').value = l[0].round; await openRound(l[0].round); }  // начался новый раунд
+    else await poll();
+  }, 1000);
+  setInterval(() => { if ($('live').checked) refreshCenter(); }, 15000);
+})();
 </script>
 </body>
 </html>

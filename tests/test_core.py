@@ -345,3 +345,14 @@ def test_going_home_beyond_search_radius_heads_to_center():
     cmd = st.decide(arena)[0]
     assert cmd["path"][-1][0] > 0
     assert s.INWARD_K > 2
+
+
+def test_viz_server_reads_whole_lines(tmp_path):
+    from tools.viz_server import list_rounds, read_chunk, record_path
+    p = tmp_path / "r1.jsonl"
+    p.write_bytes(b'{"a":1}\n{"b":2}\n{"c":')  # последняя строка ещё пишется
+    data, nxt = read_chunk(p, 0)
+    assert data == b'{"a":1}\n{"b":2}\n' and nxt == len(data)
+    assert read_chunk(p, nxt)[0] == b""
+    assert record_path("../x", tmp_path) is None and record_path("r1", tmp_path) == p
+    assert list_rounds(tmp_path)[0]["round"] == "r1"

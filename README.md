@@ -55,7 +55,8 @@ python -m bot.main          # запуск бота
 pytest -q && ruff check .   # перед каждым PR
 ```
 
-Реплеи пишутся в `records/<roundId>.jsonl`; открыть их можно в `viz/index.html` (просто открыть файл в браузере).
+Реплеи пишутся в `records/<roundId>.jsonl`. Визуализация (живая, следит за текущим раундом, и реплеи прошлых):
+`python -m tools.viz_server` → http://127.0.0.1:8765. Короткая текстовая сводка: `python -m tools.live`.
 
 ## Структура
 
