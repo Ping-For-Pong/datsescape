@@ -101,10 +101,10 @@ def run() -> None:
                     gens_this_run += 1
                     best = evo.best_genome()
                     log.info(
-                        "ПОКОЛЕНИЕ #%d [%s]: kills=%d hits=%d evac=%d coins=%d deaths=%d depth=+%.0f | "
+                        "ПОКОЛЕНИЕ #%d [%s]: kills=%d hits=%d evac=%d coins=%d deaths=%d traps=%d depth=+%.0f T=%d | "
                         "real=%.1f fit=%+.2f | ЛУЧШИЙ=%s (%+.2f) | sigma=%.3f",
                         entry["generation"], res.genome_id, res.kills, res.hits, res.evacuated,
-                        res.coins_evacuated, res.deaths, res.inward_progress,
+                        res.coins_evacuated, res.deaths, res.traps, res.inward_progress, res.turns,
                         res.real_points, res.fitness, best.id, best.mean_fitness, evo.sigma,
                     )
                     if args.max_generations > 0 and gens_this_run >= args.max_generations:
@@ -119,9 +119,9 @@ def run() -> None:
                     )
                 else:
                     log.info(
-                        "ПОХОД [%s]: kills=%d hits=%d evac=%d coins=%d deaths=%d depth=+%.0f | real=%.1f fit=%+.2f",
+                        "ПОХОД [%s]: kills=%d hits=%d evac=%d coins=%d deaths=%d traps=%d depth=+%.0f T=%d | real=%.1f fit=%+.2f",
                         res.genome_id, res.kills, res.hits, res.evacuated, res.coins_evacuated,
-                        res.deaths, res.inward_progress, res.real_points, res.fitness,
+                        res.deaths, res.traps, res.inward_progress, res.turns, res.real_points, res.fitness,
                     )
 
             if not cfg.dry_run and strategy.world.mice and (commands or strategy.want_recall):
@@ -139,10 +139,11 @@ def run() -> None:
             last_turn = key
             st = strategy.stats
             log.info(
-                "[%s gen=%d] round=%s turn=%s mice=%d cmds=%d calc=%.0fms | киллов=%d ударов=%d монет=%d эвак=%d погибло=%d",
+                "[%s gen=%d] round=%s turn=%s mice=%d cmds=%d calc=%.0fms | "
+                "киллов=%d ударов=%d монет=%d эвак=%d ловушек=%d погибло=%d",
                 strategy.genome.id, evo.generation, key[0], key[1],
                 len(strategy.world.mice), len(commands), calc_ms,
-                st["kills"], st["hits"], st["coins"], st["evacuated"], st["dead"],
+                st["kills"], st["hits"], st["coins"], st["evacuated"], st["traps"], st["dead"],
             )
             time.sleep(max(0.05, float(arena.get("nextTurnIn", 0.5)) + 0.02))
         except requests.RequestException as e:

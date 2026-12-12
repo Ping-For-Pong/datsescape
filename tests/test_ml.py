@@ -96,3 +96,97 @@ def test_ml_strategy_runs_on_real_arena_fixture():
     st = MLStrategy(Genome.baseline("g000"))
     cmds = st.decide(real)
     assert len(cmds) > 0
+
+
+def test_compute_fitness_penalizes_traps_and_rewards_tempo_and_coin_depth():
+    # Быстрый поход (119 ходов, 10 убийств) должен цениться выше медленного (246 ходов, 6 убийств)
+    _, fast_fit = compute_fitness(10, 20, 0, 0, 0, 3, 2, 50.0, traps=4, turns=119, coin_depth=0.0)
+    _, slow_fit = compute_fitness(6, 18, 0, 0, 6, 5, 0, 280.0, traps=10, turns=246, coin_depth=2.0)
+    assert fast_fit > slow_fit
+
+    # Ловушки уменьшают и реальные очки (ceil(S*0.005*L)), и fitness
+    pts_clean, fit_clean = compute_fitness(20, 30, 0, 0, 0, 2, 0, 80.0, traps=0, turns=100)
+    pts_traps, fit_traps = compute_fitness(20, 30, 0, 0, 0, 2, 0, 80.0, traps=20, turns=100)
+    assert pts_traps < pts_clean
+    assert fit_traps < fit_clean
+
+    # Продвижение с монетами к центру (coin_depth) даёт положительный градиент
+    _, fit_no_cd = compute_fitness(2, 5, 0, 0, 4, 3, 0, 100.0, traps=2, turns=100, coin_depth=0.0)
+    _, fit_cd = compute_fitness(2, 5, 0, 0, 4, 3, 0, 100.0, traps=2, turns=100, coin_depth=3.0)
+    assert fit_cd > fit_no_cd
+
+
+def test_genome_from_dict_backwards_compatible_with_old_checkpoints():
+    old_payload = {
+        "id": "g004",
+        "generation": 6,
+        "parent_id": "g003",
+        "genes": {"inward_k": 2.9, "fresh_cost": 1.3},  # без follower_caution и courier_coins
+        "mlp_weights": [0.0] * MLP_WEIGHT_COUNT,
+        "evals": 2,
+        "fitness_sum": 40.0,
+        "best_fitness": 24.4,
+        "total_kills": 12,
+        "total_evac": 0,
+        "total_coins": 0,
+        "total_deaths": 8,
+    }
+    g = Genome.from_dict(old_payload)
+    assert g.genes["follower_caution"] == 0.85
+    assert g.genes["courier_coins"] == 3.0
+    assert g.total_traps == 0
+    assert g.follower_fresh_cost() > g.genes["fresh_cost"]
+    assert g.follower_fresh_cost() <= g.risk_cost() + 1e-9
+
+
+def test_courier_mode_skips_chase_and_sprints_inward():
+    g = Genome.baseline("g000")
+    g.genes["courier_coins"] = 3.0
+    st = MLStrategy(g)
+    # Горизонтальный коридор x=10..30, y=200; центр в (200, 200) -> справа!
+    # Враг стоит СЗАДИ в (12, 200), курьер с 4 монетами стоит в (20, 200).
+    cells = [[x, 200] for x in range(10, 31)]
+    arena = {
+        "roundId": "ml_courier", "turnNo": 1, "size": [400, 400], "cells": cells, "walls": [],
+        "mice": [{
+            "id": "m1", "position": [20, 200], "facing": "right", "speed": 5, "hp": 100,
+            "pocket": {"coins": 4, "cheese": 0}, "equipment": {},
+        }],
+        "enemies": [{
+            "id": "e1", "position": [12, 200], "facing": "right", "hp": 100, "immunityTurns": 0,
+        }],
+    }
+    cmds = st.decide(arena)
+    assert cmds and cmds[0].get("path")
+    # Курьер должен бежать ВПРАВО к центру (x > 20), а не назад в погоню за врагом (x < 20)!
+    assert cmds[0]["path"][-1][0] > 20
+
+
+def test_ml_strategy_counts_traps_in_expedition_result():
+    st = MLStrategy(Genome.baseline("g000"))
+    cells = [[x, 5] for x in range(0, 20)]
+    for t in range(1, 5):
+        moves = (
+            [{"mouseId": "m1", "action": "move", "requested": 5, "steps": 2, "reason": "trap", "position": [4, 5], "alive": True}]
+            if t == 3
+            else []
+        )
+        arena = {
+            "roundId": "ml_traps", "turnNo": t, "size": [400, 400], "cells": cells, "walls": [],
+            "mice": [{"id": "m1", "position": [2 + t, 5], "facing": "right", "speed": 5, "hp": 100 if t < 3 else 50,
+                      "pocket": {"coins": 0, "cheese": 0}, "equipment": {}}],
+            "moves": moves,
+        }
+        st.decide(arena)
+    st.decide({
+        "roundId": "ml_traps", "turnNo": 5, "size": [400, 400], "cells": cells, "walls": [],
+        "mice": [],
+        "moves": [{
+            "mouseId": "m1", "action": "move", "requested": 5, "steps": 1,
+            "reason": "trap", "position": [7, 5], "alive": False,
+        }],
+    })
+    res = st.pop_completed_expedition()
+    assert res is not None
+    assert res.traps == 2
+    assert st.stats["traps"] == 2

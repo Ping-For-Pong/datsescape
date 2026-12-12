@@ -88,7 +88,7 @@ class EvolutionManager:
         target = next((g for g in self.elites if g.id == res.genome_id), None)
         if target is None:
             target = self.active
-        target.record_eval(res.fitness, res.kills, res.evacuated, res.coins_evacuated, res.deaths)
+        target.record_eval(res.fitness, res.kills, res.evacuated, res.coins_evacuated, res.deaths, res.traps)
 
         # Адаптация sigma по правилу 1/5 (Rechenberg) для новых мутантов
         if self._parent_ref_fitness is not None:
@@ -170,7 +170,8 @@ class EvolutionManager:
             lines.append(
                 f"  #{idx} {g.id} (gen={g.generation}, parent={g.parent_id}): "
                 f"mean_fit={mf} best={bf} evals={g.evals} | "
-                f"kills={g.total_kills} evac={g.total_evac} coins={g.total_coins} deaths={g.total_deaths}"
+                f"kills={g.total_kills} evac={g.total_evac} coins={g.total_coins} "
+                f"deaths={g.total_deaths} traps={g.total_traps}"
             )
         best = self.best_genome()
         lines.append("  Лучшие гены:")

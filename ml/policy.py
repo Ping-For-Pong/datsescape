@@ -54,6 +54,8 @@ class ExpeditionResult:
     inward_progress: float
     real_points: float
     fitness: float
+    traps: int = 0
+    coin_depth: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +73,8 @@ class ExpeditionResult:
             "deaths": self.deaths,
             "recalls": self.recalls,
             "heals": self.heals,
+            "traps": self.traps,
+            "coin_depth": round(self.coin_depth, 2),
             "inward_progress": round(self.inward_progress, 1),
             "real_points": round(self.real_points, 2),
             "fitness": round(self.fitness, 3),
@@ -86,21 +90,33 @@ def compute_fitness(
     deaths: int,
     recalls: int,
     inward_progress: float,
+    traps: int = 0,
+    turns: int = 100,
+    coin_depth: float = 0.0,
 ) -> tuple[float, float]:
     """Вычисляет (реальные_очки_игры, fitness_для_эволюции).
 
-    Реальные очки доминируют (15 за сданную монету, 1 за эвакуацию, 1 за убийство),
-    а мягкий shaping (попадания, собранные монеты, проход к центру, штраф за гибели)
-    даёт гладкий градиент обучения с самых первых поколений.
+    Учитывает:
+    - реальные очки (15/монета, 1/эвакуация, 1/убийство) с реальным штрафом за ловушки (ceil(S*0.005*L)),
+    - темп набора очков за время (очки / ход), чтобы за 900 ходов выжимать максимум,
+    - прямой штраф за ловушки (берегут HP и не режут общий счёт раунда),
+    - shaping за доставку монет ближе к центру (coin_depth -> эвакуации).
     """
-    real_points = 15.0 * coins_evacuated + 1.0 * evacuated + 1.0 * kills
+    gross = 15.0 * coins_evacuated + 1.0 * evacuated + 1.0 * kills
+    trap_loss = float(math.ceil(gross * 0.005 * traps)) if (gross > 0 and traps > 0) else 0.0
+    real_points = max(0.0, gross - trap_loss)
+    eff_turns = max(30, turns)
+    pace_bonus = (real_points / eff_turns) * 85.0
     fitness = (
         15.0 * coins_evacuated
         + 1.5 * evacuated
         + 2.0 * kills
-        + 0.20 * hits
-        + 0.35 * coins_looted
-        + 0.04 * inward_progress
+        + pace_bonus
+        + 0.15 * hits
+        + 0.30 * coins_looted
+        + 1.20 * coin_depth
+        + 0.03 * inward_progress
+        - 0.45 * traps
         - 0.65 * deaths
         - 0.15 * recalls
     )
@@ -135,7 +151,7 @@ class MLStrategy:
         self._ball_waits: dict[str, tuple[Cell, int]] = {}
         self._enemy_mem: dict[str, tuple[Cell, str, float, int, int, int]] = {}
         self._stats_round: str | None = None
-        self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0, "kills": 0, "hits": 0}
+        self.stats = {"evacuated": 0, "coins": 0, "dead": 0, "coins_lost": 0, "kills": 0, "hits": 0, "traps": 0}
 
         # Трекинг текущего похода (1 поход = 1 оценка генома в эволюции!)
         self._exp_active = False
@@ -151,6 +167,8 @@ class MLStrategy:
         self._exp_deaths = 0
         self._exp_recalls = 0
         self._exp_heals = 0
+        self._exp_traps = 0
+        self._exp_coin_depth = 0.0
         self._exp_start_r: float | None = None
         self._exp_min_r: float | None = None
         self._completed_queue: deque[ExpeditionResult] = deque()
@@ -185,6 +203,9 @@ class MLStrategy:
             deaths=self._exp_deaths,
             recalls=self._exp_recalls,
             inward_progress=inward,
+            traps=self._exp_traps,
+            turns=self._exp_turns,
+            coin_depth=self._exp_coin_depth,
         )
         self._completed_queue.append(
             ExpeditionResult(
@@ -205,6 +226,8 @@ class MLStrategy:
                 inward_progress=inward,
                 real_points=real_pts,
                 fitness=fit,
+                traps=self._exp_traps,
+                coin_depth=self._exp_coin_depth,
             )
         )
 
@@ -222,6 +245,8 @@ class MLStrategy:
         self._exp_deaths = 0
         self._exp_recalls = 0
         self._exp_heals = 0
+        self._exp_traps = 0
+        self._exp_coin_depth = 0.0
         ec = self.world.guess_exit()
         if ec is not None and self.world.mice:
             rs = [math.hypot(m.pos[0] - ec[0], m.pos[1] - ec[1]) for m in self.world.mice]
@@ -405,6 +430,7 @@ class MLStrategy:
             if now:
                 self._exp_turns += 1
                 ec = w.guess_exit()
+                cur_coin_depth = 0.0
                 for m in w.mice:
                     if m.coins > self._exp_coins_peak.get(m.id, 0):
                         self._exp_coins_peak[m.id] = m.coins
@@ -412,6 +438,11 @@ class MLStrategy:
                         r = math.hypot(m.pos[0] - ec[0], m.pos[1] - ec[1])
                         if self._exp_min_r is None or r < self._exp_min_r:
                             self._exp_min_r = r
+                        if m.coins > 0 and self._exp_start_r is not None and self._exp_start_r > 1.0:
+                            prog = max(0.0, self._exp_start_r - r) / self._exp_start_r
+                            cur_coin_depth += m.coins * prog
+                if cur_coin_depth > self._exp_coin_depth:
+                    self._exp_coin_depth = cur_coin_depth
             else:
                 self._finish_expedition(w.turn)
 
@@ -421,6 +452,7 @@ class MLStrategy:
 
     def _learn_from_moves(self, arena: dict) -> None:
         w = self.world
+        rid = str(arena.get("roundId"))
         ball_hits = {
             str(e.get("mouseId"))
             for e in arena.get("trapEvents") or []
@@ -429,6 +461,10 @@ class MLStrategy:
         for mv in arena.get("moves") or []:
             reason = mv.get("reason")
             mid = str(mv.get("mouseId"))
+            if reason in ("trap", "teleport"):
+                self.stats["traps"] += 1
+                if self._exp_active and rid == self._exp_round:
+                    self._exp_traps += 1
             if reason == "trap" and mid in ball_hits:
                 continue
             path = self.last_paths.get(mid)
@@ -562,13 +598,14 @@ class MLStrategy:
                     used_stops.add(stop)
                 killed_eids.add(eid)
 
-        # Проход 2: ослабляющие удары (порог урона и HP заданы генами!).
+        # Проход 2: ослабляющие удары (порог урона и HP заданы генами; курьеры с монетами не отвлекаются).
+        courier_coins = int(round(g.get("courier_coins", 3.0)))
         for m in w.mice:
             if m.id in used_mice or m.dash_cooldown > 0:
                 continue
             if m.hp <= low_combat_hp and not m.has_armor:
                 continue
-            if m.coins >= 4 and m.hp <= 55:
+            if m.coins >= courier_coins or m.coins >= m.coin_capacity:
                 continue
             best: tuple[float, dict[str, Any], Cell] | None = None
             for e in targets:
@@ -752,6 +789,8 @@ class MLStrategy:
         g = self.genome.genes
         fresh_cost = g["fresh_cost"]
         risk_cost = self.genome.risk_cost()
+        follower_fresh = self.genome.follower_fresh_cost()
+        courier_coins = int(round(g.get("courier_coins", 3.0)))
         ball_soft_cost = g["ball_soft_cost"]
         heal_below = g["heal_below"]
         low_combat_hp = g["low_combat_hp"]
@@ -810,17 +849,64 @@ class MLStrategy:
             fresh_cost=fresh_cost, trap_cost=TRAP_COOLDOWN_COST,
             query_cells=query, soft_danger=danger, soft_cost=ball_soft_cost,
         )
-        need_wounded = any(m.hp <= low_combat_hp + 5 for m in w.mice)
-        wounded_field = (
-            multi_source_dijkstra(
-                seeds, allowed, trodden, trap_all,
-                fresh_cost=risk_cost, trap_cost=TRAP_COOLDOWN_COST,
-                query_cells={m.pos for m in w.mice if m.hp <= low_combat_hp + 5},
-                soft_danger=danger, soft_cost=ball_soft_cost,
+
+        def pick_scout_and_fields() -> tuple[
+            str | None,
+            tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
+            tuple[dict[Cell, float], dict[Cell, Cell | None], dict[Cell, Cell]] | None,
+        ]:
+            # Точка-разведчик (1 здоровая мышь, приоритет кепке): открывает новые клетки;
+            # остальные (ведомые + раненые + курьеры) идут гуськом по проверенной колее trodden!
+            scout_cands = [
+                m for m in w.mice
+                if m.hp > low_combat_hp + 5 and m.coins < courier_coins and m.coins < m.coin_capacity
+            ]
+            sid = (
+                min(scout_cands, key=lambda m: (not m.has_cap, pot.get(m.pos, 9999.0))).id
+                if scout_cands
+                else None
             )
-            if need_wounded
-            else None
-        )
+            cautious_mice = {
+                m.pos for m in w.mice
+                if m.hp <= low_combat_hp + 5 or m.coins >= courier_coins or m.coins >= m.coin_capacity
+            }
+            follower_mice = {
+                m.pos for m in w.mice
+                if m.id != sid and m.pos not in cautious_mice
+            }
+            use_follower = bool(follower_mice) and follower_fresh > fresh_cost + 0.05
+            merge_fields = bool(cautious_mice) and use_follower and abs(follower_fresh - risk_cost) <= 0.12
+            if merge_fields:
+                shared = multi_source_dijkstra(
+                    seeds, allowed, trodden, trap_all,
+                    fresh_cost=risk_cost, trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells=cautious_mice | follower_mice,
+                    soft_danger=danger, soft_cost=ball_soft_cost,
+                )
+                return sid, shared, shared
+            w_field = (
+                multi_source_dijkstra(
+                    seeds, allowed, trodden, trap_all,
+                    fresh_cost=risk_cost, trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells=cautious_mice,
+                    soft_danger=danger, soft_cost=ball_soft_cost,
+                )
+                if cautious_mice
+                else None
+            )
+            f_field = (
+                multi_source_dijkstra(
+                    seeds, allowed, trodden, trap_all,
+                    fresh_cost=follower_fresh, trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells=follower_mice,
+                    soft_danger=danger, soft_cost=ball_soft_cost,
+                )
+                if use_follower
+                else None
+            )
+            return sid, w_field, f_field
+
+        scout_id, wounded_field, follower_field = pick_scout_and_fields()
 
         eta: dict[str, float] = {}
         for m in w.mice:
@@ -844,16 +930,7 @@ class MLStrategy:
                 fresh_cost=fresh_cost, trap_cost=TRAP_COOLDOWN_COST,
                 query_cells=query, soft_danger=danger, soft_cost=ball_soft_cost,
             )
-            wounded_field = (
-                multi_source_dijkstra(
-                    seeds, allowed, trodden, trap_all,
-                    fresh_cost=risk_cost, trap_cost=TRAP_COOLDOWN_COST,
-                    query_cells={m.pos for m in w.mice if m.hp <= low_combat_hp + 5},
-                    soft_danger=danger, soft_cost=ball_soft_cost,
-                )
-                if need_wounded
-                else None
-            )
+            scout_id, wounded_field, follower_field = pick_scout_and_fields()
 
         prey = self._update_enemy_memory()
         fighters = sum(1 for m in w.mice if m.hp > low_combat_hp or m.has_armor)
@@ -918,14 +995,22 @@ class MLStrategy:
             if m.id in pre_cmds:
                 commands.append(pre_cmds[m.id])
                 continue
-            m_pot, m_nxt, m_src = (
-                wounded_field if (m.hp <= low_combat_hp + 5 and wounded_field is not None) else (pot, nxt, src)
-            )
+            is_courier = m.coins >= courier_coins or m.coins >= m.coin_capacity
+            is_cautious = m.hp <= low_combat_hp + 5 or is_courier
+            if is_cautious and wounded_field is not None:
+                m_pot, m_nxt, m_src = wounded_field
+                m_fresh = risk_cost
+            elif m.id != scout_id and follower_field is not None:
+                m_pot, m_nxt, m_src = follower_field
+                m_fresh = follower_fresh
+            else:
+                m_pot, m_nxt, m_src = (pot, nxt, src)
+                m_fresh = fresh_cost
             cmd = self._decide_mouse(
                 m, m_pot, m_nxt, m_src, exit_cell, exit_cells, reachable_exits,
                 prey, outnumbered, ally_ratio, pack_center, danger, danger_next,
                 active_traps, trap_all, temp_blocked, allowed, trodden, usable_fr,
-                claimed, claimed_flanks, eta[m.id],
+                claimed, claimed_flanks, eta[m.id], m_fresh, is_courier,
             )
             if cmd:
                 if cmd.get("path"):
@@ -974,12 +1059,14 @@ class MLStrategy:
         claimed: set[Cell],
         claimed_flanks: set[tuple[Cell, int]],
         eta: float,
+        mouse_fresh: float,
+        is_courier: bool,
     ) -> dict | None:
         w = self.world
         g = self.genome.genes
         turns_left = ROUND_TURNS - w.turn
         low_combat_hp = g["low_combat_hp"]
-        fresh = self.genome.risk_cost() if m.hp <= low_combat_hp + 5 else g["fresh_cost"]
+        fresh = mouse_fresh
         loot_radius = g["loot_radius"]
 
         def passable(c: Cell) -> bool:
@@ -1070,8 +1157,8 @@ class MLStrategy:
                             sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, 1.5, -0.5)
                             candidates.append((sc, cmd, None))
 
-        # Кандидат C: Охота и окружение врага (Wolfpack chase)
-        can_hunt = m.hp > low_combat_hp or m.has_armor
+        # Кандидат C: Охота и окружение врага (Wolfpack chase; курьер с монетами не отвлекается!)
+        can_hunt = (m.hp > low_combat_hp or m.has_armor) and not is_courier
         hunt_prey = [p for p in prey if p[2] <= 50] if outnumbered else prey
         chase_rad = g["chase_radius"]
         hunt_prey = [p for p in hunt_prey if manhattan(m.pos, p[0]) <= chase_rad]
@@ -1082,9 +1169,11 @@ class MLStrategy:
                 sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.7)
                 candidates.append((sc, chase_cmd, None))
 
-        # Кандидат D: Подбор лута (монеты, мешки, вещи, сыр)
+        # Кандидат D: Подбор лута (монеты, мешки, вещи, сыр; курьер берёт только попутный!)
         if not tight_home:
-            loot_res = self._pick_loot(m, local_dist, pot, claimed, danger_next)
+            loot_res = self._pick_loot(
+                m, local_dist, pot, claimed, danger_next, max_detour=(3.5 if is_courier else None)
+            )
             if loot_res is not None:
                 loot_c, loot_val = loot_res
                 cmd = self._preview_path(m, path_from_tree(local_tree, loot_c)[: m.speed])
@@ -1093,7 +1182,7 @@ class MLStrategy:
                     sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.1)
                     candidates.append((sc, cmd, loot_c))
 
-        # Кандидат E: Марш к центру / верность текущей ветке (плюс притяжение к стае pack_cohesion)
+        # Кандидат E: Марш к центру / верность текущей ветке (плюс спринт курьера и притяжение к стае)
         if not avoid_empty_exit:
             march_cmd = self._march_inward(
                 m, pot, nxt, src, local_tree, local_dist, exit_cell, exit_cells, reachable_exits,
@@ -1101,13 +1190,13 @@ class MLStrategy:
             )
             if march_cmd is not None:
                 cohesion_bonus = 0.0
-                if pack_center is not None and march_cmd.get("path"):
+                if not is_courier and pack_center is not None and march_cmd.get("path"):
                     end = tuple(march_cmd["path"][-1])
                     d_now = manhattan(m.pos, pack_center)
                     d_end = manhattan(end, pack_center)
                     if d_now > 10 and d_end < d_now:
                         cohesion_bonus = g["pack_cohesion"] * 0.25
-                base_u = (1.6 if full_home or tight_home else 0.75) + cohesion_bonus
+                base_u = (1.65 if (full_home or tight_home or is_courier) else 0.75) + cohesion_bonus
                 sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.2)
                 candidates.append((sc, march_cmd, None))
 
@@ -1149,10 +1238,12 @@ class MLStrategy:
         pot: dict[Cell, float],
         claimed: set[Cell],
         danger_next: set[Cell],
+        max_detour: float | None = None,
     ) -> tuple[Cell, float] | None:
         w = self.world
         g = self.genome.genes
         max_range = g["loot_radius"]
+        detour_limit = max_detour if max_detour is not None else max_range
         base_pot = pot.get(m.pos)
         needs_gear = not (m.has_boots and m.has_belt and m.has_cap and m.has_armor)
         best: tuple[Cell, float] | None = None
@@ -1165,7 +1256,7 @@ class MLStrategy:
             if d is None or d <= 0 or d > max_range:
                 return
             detour = (d + pot[c] - base_pot) if (base_pot is not None and c in pot) else d
-            if detour > max_range:
+            if detour > detour_limit:
                 return
             score = val / (2.0 + max(0.0, detour))
             if best is None or score > best[1]:

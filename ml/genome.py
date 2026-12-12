@@ -16,6 +16,7 @@ GENE_SPECS: list[tuple[str, float, float, float]] = [
     ("inward_k", 1.8, 5.5, 3.2),
     ("fresh_cost", 1.0, 2.2, 1.4),
     ("risk_cost_ratio", 0.35, 0.66, 0.62),  # risk_cost = inward_k * risk_cost_ratio (всегда < 0.707*inward_k!)
+    ("follower_caution", 0.0, 1.0, 0.85),  # насколько ведомые держатся проверенной колеи trodden (0=разведка, 1=гуськом)
     ("branch_loyalty", 0.0, 55.0, 28.0),
     ("ball_soft_cost", 6.0, 40.0, 18.0),
     ("pack_cohesion", 0.0, 2.5, 0.4),  # притяжение к центру масс отряда
@@ -34,6 +35,7 @@ GENE_SPECS: list[tuple[str, float, float, float]] = [
     ("bag_value", 8.0, 40.0, 22.0),
     ("loot_radius", 6.0, 24.0, 16.0),
     ("evac_coins_min", 1.0, 6.0, 1.0),
+    ("courier_coins", 2.0, 6.0, 3.0),  # с какого числа монет мышь переходит в спринт-курьера к центру
     ("recall_aggression", 0.0, 1.0, 0.5),
 ]
 
@@ -88,6 +90,7 @@ class Genome:
     total_evac: int = 0
     total_coins: int = 0
     total_deaths: int = 0
+    total_traps: int = 0
 
     @classmethod
     def baseline(cls, gid: str = "g000") -> Genome:
@@ -104,10 +107,19 @@ class Genome:
     def risk_cost(self) -> float:
         return self.genes["inward_k"] * self.genes["risk_cost_ratio"]
 
+    def follower_fresh_cost(self) -> float:
+        fc = self.genes["fresh_cost"]
+        rc = self.risk_cost()
+        if rc <= fc:
+            return fc
+        return fc + (rc - fc) * self.genes.get("follower_caution", 0.85)
+
     def mlp(self) -> TinyMLP:
         return TinyMLP(self.mlp_weights)
 
-    def record_eval(self, fitness: float, kills: int, evac: int, coins: int, deaths: int) -> None:
+    def record_eval(
+        self, fitness: float, kills: int, evac: int, coins: int, deaths: int, traps: int = 0
+    ) -> None:
         self.evals += 1
         self.fitness_sum += fitness
         if fitness > self.best_fitness:
@@ -116,6 +128,7 @@ class Genome:
         self.total_evac += evac
         self.total_coins += coins
         self.total_deaths += deaths
+        self.total_traps += traps
 
     def mutate(self, new_id: str, generation: int, sigma: float, rng: random.Random) -> Genome:
         """Гауссова мутация тактических генов (в нормированной шкале) и весов TinyMLP."""
@@ -183,6 +196,7 @@ class Genome:
             "total_evac": self.total_evac,
             "total_coins": self.total_coins,
             "total_deaths": self.total_deaths,
+            "total_traps": self.total_traps,
         }
 
     @classmethod
@@ -206,4 +220,5 @@ class Genome:
             total_evac=int(d.get("total_evac", 0)),
             total_coins=int(d.get("total_coins", 0)),
             total_deaths=int(d.get("total_deaths", 0)),
+            total_traps=int(d.get("total_traps", 0)),
         )
