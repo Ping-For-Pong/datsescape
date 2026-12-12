@@ -48,6 +48,9 @@ IGNORED_FRONTIER_TTL = 20
 EXIT_MARGIN = 15
 UNKNOWN_EXIT_ETA = 40.0
 INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.0"))
+BRANCH_LOYALTY_BONUS = 25.0  # не бросаем открытую ветку перед носом ради разворота назад без явного выигрыша
+BRANCH_LOYALTY_TTL = 20
+BRANCH_NEAR_RADIUS = 4
 
 
 def manhattan(a: Cell, b: Cell) -> int:
@@ -689,10 +692,36 @@ class Strategy:
                 if cmd is not None:
                     return cmd
 
-        # 5. Единый марш стаи к центру (туда стекаются все враги и монеты!).
+        # 5. Верность текущей ветке (гистерезис): если мышь уже почти дошла до выбранной границы
+        #    перед собой, не разворачиваем её назад ради чуть лучшей ветки вдалеке (бонус BRANCH_LOYALTY_BONUS).
+        if not avoid_empty_exit and not reachable_exits and exit_cell is not None and m.id in self.targets:
+            prev_t, since = self.targets[m.id]
+            if w.turn - since <= BRANCH_LOYALTY_TTL:
+                best_keep: tuple[float, Cell] | None = None
+                ex, ey = exit_cell
+                for f in usable_fr:
+                    if manhattan(f, prev_t) <= BRANCH_NEAR_RADIUS and f in local_dist and f != m.pos:
+                        sc = local_dist[f] + INWARD_K * math.hypot(f[0] - ex, f[1] - ey)
+                        if best_keep is None or sc < best_keep[0]:
+                            best_keep = (sc, f)
+                if best_keep is not None and best_keep[0] <= pot.get(m.pos, 1e9) + BRANCH_LOYALTY_BONUS:
+                    keep_f = best_keep[1]
+                    kpath = path_from_tree(local_tree, keep_f)[: m.speed]
+                    if kpath:
+                        self.targets[m.id] = (keep_f, since)
+                        kseen = {m.pos, *kpath}
+                        self._extend_unknown(
+                            m, kpath, kseen, exit_cell, exit_cells, danger, active_traps, temp_blocked
+                        )
+                        cmd = self._finalize_path(m, kpath, claimed)
+                        if cmd is not None:
+                            return cmd
+            self.targets.pop(m.id, None)
+
+        # 5б. Единый марш стаи к центру (туда стекаются все враги и монеты!).
         if not avoid_empty_exit:
             cmd = self._follow_potential(
-                m, pot, nxt, exit_cell, exit_cells, reachable_exits,
+                m, pot, nxt, src, exit_cell, exit_cells, reachable_exits,
                 danger, active_traps, temp_blocked, allowed, trodden, trap_all, usable_fr, fresh, claimed,
             )
             if cmd is not None:
@@ -785,11 +814,62 @@ class Strategy:
 
         return best_cell
 
+    def _extend_unknown(
+        self,
+        m: Mouse,
+        path: list[Cell],
+        seen: set[Cell],
+        exit_cell: Cell | None,
+        exit_cells: set[Cell],
+        danger: set[Cell],
+        active_traps: set[Cell],
+        temp_blocked: set[Cell],
+    ) -> None:
+        """Если путь закончился на границе до исчерпания m.speed — пробиваем неизвестность вперёд."""
+        if len(path) >= m.speed:
+            return
+        w = self.world
+        cur = path[-1] if path else m.pos
+        last_dir = (
+            (path[-1][0] - (path[-2][0] if len(path) >= 2 else m.pos[0]),
+             path[-1][1] - (path[-2][1] if len(path) >= 2 else m.pos[1]))
+            if path
+            else DIRS.get(m.facing, (0, -1))
+        )
+        while len(path) < m.speed:
+            unknown_cands = [
+                nb for nb in neighbors(cur)
+                if nb not in seen
+                and nb not in w.passable
+                and nb not in w.walls
+                and nb not in w.blocked
+                and nb not in danger
+                and nb not in active_traps
+                and nb not in temp_blocked
+                and nb not in self._dead_cavities
+            ]
+            if not unknown_cands:
+                break
+            if exit_cell is not None:
+                best_nb = min(unknown_cands, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
+            else:
+                best_nb = max(
+                    unknown_cands,
+                    key=lambda c: (c[0] - cur[0]) * last_dir[0] + (c[1] - cur[1]) * last_dir[1],
+                )
+            last_dir = (best_nb[0] - cur[0], best_nb[1] - cur[1])
+            path.append(best_nb)
+            seen.add(best_nb)
+            cur = best_nb
+            if cur in exit_cells and cur not in self._ends:
+                break
+
     def _follow_potential(
         self,
         m: Mouse,
         pot: dict[Cell, float],
         nxt: dict[Cell, Cell | None],
+        src: dict[Cell, Cell],
         exit_cell: Cell | None,
         exit_cells: set[Cell],
         reachable_exits: set[Cell],
@@ -815,6 +895,10 @@ class Strategy:
             cur = min(cands, key=pot.__getitem__)
             path.append(cur)
             seen.add(cur)
+
+        seed = src.get(cur)
+        if seed is not None:
+            self.targets[m.id] = (seed, w.turn)
 
         blocked_by_ball = False
         blocked_step: Cell | None = None
@@ -866,40 +950,8 @@ class Strategy:
 
         # Пробиваем неизвестность вперёд к центру, но останавливаемся на клетках зоны выхода 5×5!
         stop_here = blocked_by_ball or (cur in exit_cells and cur != m.pos)
-        if not stop_here and len(path) < m.speed:
-            last_dir = (
-                (path[-1][0] - (path[-2][0] if len(path) >= 2 else m.pos[0]),
-                 path[-1][1] - (path[-2][1] if len(path) >= 2 else m.pos[1]))
-                if path
-                else DIRS.get(m.facing, (0, -1))
-            )
-            while len(path) < m.speed:
-                unknown_cands = [
-                    nb for nb in neighbors(cur)
-                    if nb not in seen
-                    and nb not in w.passable
-                    and nb not in w.walls
-                    and nb not in w.blocked
-                    and nb not in danger
-                    and nb not in active_traps
-                    and nb not in temp_blocked
-                    and nb not in self._dead_cavities
-                ]
-                if not unknown_cands:
-                    break
-                if exit_cell is not None:
-                    best_nb = min(unknown_cands, key=lambda c: (c[0] - exit_cell[0]) ** 2 + (c[1] - exit_cell[1]) ** 2)
-                else:
-                    best_nb = max(
-                        unknown_cands,
-                        key=lambda c: (c[0] - cur[0]) * last_dir[0] + (c[1] - cur[1]) * last_dir[1],
-                    )
-                last_dir = (best_nb[0] - cur[0], best_nb[1] - cur[1])
-                path.append(best_nb)
-                seen.add(best_nb)
-                cur = best_nb
-                if cur in exit_cells and cur not in self._ends:
-                    break
+        if not stop_here:
+            self._extend_unknown(m, path, seen, exit_cell, exit_cells, danger, active_traps, temp_blocked)
 
         return self._finalize_path(m, path, claimed)
 

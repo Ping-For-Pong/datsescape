@@ -974,3 +974,26 @@ def test_short_piston_ball_hard_blocks_corridor_no_pingpong():
     }
     cmd_next = st.decide(arena_next)[0]
     assert cmd_next["path"][-1][0] < 5
+
+
+def test_branch_loyalty_finishes_local_frontier_instead_of_reversing():
+    """Гистерезис ветки (регрессия 18545 t=775..776): если мышь уже в 2 шагах от своей границы
+    слева, она дожимает и вскрывает её, а не разворачивается назад ради чуть лучшей границы позади."""
+    # Коридор x=10..22, y=50; центр справа (400, 50).
+    # Разница потенциалов между правой (22, 50) и левой (10, 50) ~19 < BRANCH_LOYALTY_BONUS (25),
+    # поэтому мышь в (12, 50) с целью (10, 50) дожимает левую ветку и не разворачивается!
+    cells = [[x, 50] for x in range(10, 23)]
+    walls = [[x, 49] for x in range(10, 23)] + [[x, 51] for x in range(10, 23)]
+    st = Strategy()
+    st.world.round_id = "loyal"
+    st._stats_round = "loyal"
+    st.expedition.round_id = "loyal"
+    st.expedition.number = 1
+    st.expedition.prev_ids = {"m1"}
+    st.targets["m1"] = ((10, 50), 10)
+    arena = {
+        "roundId": "loyal", "turnNo": 12, "size": [800, 100], "cells": cells, "walls": walls,
+        "mice": [{"id": "m1", "position": [12, 50], "speed": 5, "hp": 100, "facing": "left", "pocket": {}}],
+    }
+    cmd = st.decide(arena)[0]
+    assert cmd["path"][-1][0] <= 10  # дожала левую границу и прошла в неизвестность, а не развернулась направо!
