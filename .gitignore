@@ -12,3 +12,4 @@ records/
 .vscode/
 mode.txt
 logs/
+ml/checkpoints/
