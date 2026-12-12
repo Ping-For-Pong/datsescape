@@ -29,6 +29,8 @@ GHOST_BALL_TTL = 60  # сколько ходов помнить шар, кото
 HATCH_TELEPORT_COOLDOWN = 6  # ловушка снова активна на ходу N + 6
 # Запас от внешнего края круга: внутри r < R - 25 все коридоры ≥2 клеток шириной (0 исключений на 5 раундах).
 INTERIOR_RIM_MARGIN = 25.0
+BASE_MOUSE_SPEED = 8
+BASE_DASH_RANGE = 11
 
 
 def cell(v: Iterable[Any]) -> Cell:
@@ -62,7 +64,7 @@ class Mouse:
             id=str(d.get("id")),
             pos=cell(d.get("position", (0, 0))),
             facing=str(d.get("facing", "up")),
-            speed=int(d.get("speed", 5)),
+            speed=int(d.get("speed", BASE_MOUSE_SPEED)),
             hp=float(d.get("hp", 100)),
             coins=int(pocket.get("coins", 0) or 0),
             cheese=int(pocket.get("cheese", 0) or 0),
@@ -417,7 +419,9 @@ class World:
         x, y = pos
         for k in range(1, steps + 1):
             nxt = (x + d[0], y + d[1])
-            if nxt in self.walls or nxt not in self.passable:
+            if nxt in self.walls:
+                return None  # известная стена: _roll уже просчитал точный отскок
+            if nxt not in self.passable:
                 return k
             x, y = nxt
         return None
@@ -432,7 +436,18 @@ class World:
             if isinstance(b, dict) and b.get("position") is not None and b.get("type", "ball") == "ball":
                 d = DIRS.get(str(b.get("facing", "")))
                 if d is not None:
-                    seen.append((cell(b["position"]), d))
+                    bpos = cell(b["position"])
+                    seen.append((bpos, d))
+                    # По уточнению организаторов: на всём пути шара нет других ловушек -> 100% trodden!
+                    self.trodden.add(bpos)
+                    for step_dir in (d, (-d[0], -d[1])):
+                        cx, cy = bpos
+                        for _ in range(40):
+                            cx += step_dir[0]
+                            cy += step_dir[1]
+                            if (cx, cy) not in self.passable or (cx, cy) in self.walls:
+                                break
+                            self.trodden.add((cx, cy))
         ghosts = []
         for g in self.ghost_balls:
             dt = self.turn - g["turn"]
@@ -482,9 +497,12 @@ class World:
         for g in self.ghost_balls:
             pos = g["pos"]
             d = g["dir"]
+            visible = bool(g.get("visible"))
             danger.add(pos)
-            danger.update(neighbors(pos))
-            margin = BALL_MARGIN if g.get("visible") else BALL_MARGIN + 2
+            if not visible:
+                danger.update(neighbors(pos))
+            # Для видимого шара известна точная физика (6 кл./ход с отскоком от стен) — без ложного +2 запаса!
+            margin = 0 if visible else BALL_MARGIN + 2
             self._roll(pos, d, BALL_SPEED * horizon + margin, danger)
             # Если на дистанции хода впереди стена или неизвестная клетка (может оказаться стеной),
             # шар способен отскочить и вернуться назад по той же линии (баг t=18 и t=301 в 18518).

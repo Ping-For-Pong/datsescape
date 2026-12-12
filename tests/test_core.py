@@ -1143,3 +1143,115 @@ def test_infer_geometry_server_overrides_inferred_cell():
     assert (202, 361) in w.walls
     w.update({"roundId": "geom_ov", "turnNo": 2, "size": [823, 823], "cells": [[202, 361]], "walls": [], "mice": []})
     assert (202, 361) in w.passable and (202, 361) not in w.walls
+
+
+def test_base_speed_8_and_dash_range_11_without_cheese():
+    """Обновление баланса: базовая скорость 8, базовый рывок 11 (без сыра/сапог)."""
+    from bot.combat import plan_attacks
+    from bot.world import Mouse
+
+    assert Mouse.parse({"id": "m1", "position": [0, 0]}).speed == 8
+    w = World()
+    w.update({
+        "roundId": "dash11",
+        "turnNo": 10,
+        "cells": [[x, 0] for x in range(0, 14)],
+        "walls": [],
+        "mice": [{"id": "m1", "position": [0, 0], "facing": "right", "hp": 100,
+                  "dashCooldown": 0, "immunityTurns": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [12, 0], "facing": "right", "hp": 50,
+                   "dashCooldown": 2, "immunityTurns": 0, "pocket": {"coins": 2, "cheese": 0},
+                   "equipment": {}, "seenBy": ["m1"]}],
+    })
+    cmds = plan_attacks(w, w.mice, set())
+    assert "m1" in cmds
+    assert cmds["m1"]["target"] == "e1"
+    assert "boost" not in cmds["m1"]
+    assert len(cmds["m1"]["path"]) == 12  # 11 шагов до stop=(11,0) + клетка цели (12,0)
+
+
+def test_ball_corridor_marked_trodden_and_visible_ball_exact_6_steps():
+    """Уточнение по шару: весь коридор пути шара — trodden (там нет люков/телепортов),
+    а для видимого шара зона опасности ровно 6 клеток без боковых соседей и лишнего +2."""
+    w = World()
+    w.update({
+        "roundId": "ball_rule",
+        "turnNo": 5,
+        "cells": [[x, 5] for x in range(1, 15)] + [[5, 4], [5, 6]],
+        "walls": [[0, 5], [15, 5]],
+        "traps": [{"position": [5, 5], "type": "ball", "facing": "right", "active": True}],
+        "mice": [],
+    })
+    # Весь коридор x=1..14 до стен — без скрытых ловушек (trodden).
+    assert (1, 5) in w.trodden and (14, 5) in w.trodden
+    d = w.ball_danger(horizon=1)
+    assert (11, 5) in d       # ровно 6 клеток вперёд (5 + 6)
+    assert (12, 5) not in d   # без ложного +2 запаса для видимого шара
+    assert (5, 4) not in d and (5, 6) not in d  # без боковых соседей поперёк коридора
+
+
+def test_step_occ_prevents_same_step_chokepoint_collision():
+    """Две мыши, входящие в 1-клеточное горлышко, не должны занимать одну клетку на одном шаге."""
+    cells = [[10, 4], [10, 6]] + [[x, 5] for x in range(10, 22)]
+    walls = [[9, 4], [11, 4], [9, 6], [11, 6], [9, 5]] + [[x, 4] for x in range(12, 22)] + [[x, 6] for x in range(12, 22)]
+    arena = {
+        "roundId": "choke",
+        "turnNo": 5,
+        "size": [200, 200],
+        "cells": cells,
+        "walls": walls,
+        "mice": [
+            {"id": "a", "position": [10, 4], "speed": 8, "hp": 100, "facing": "down", "pocket": {}},
+            {"id": "b", "position": [10, 6], "speed": 8, "hp": 100, "facing": "up", "pocket": {}},
+        ],
+    }
+    cmds = Strategy().decide(arena)
+    step_cells: set[tuple[int, tuple[int, int]]] = set()
+    for c in cmds:
+        for idx, pt in enumerate(c.get("path") or []):
+            key = (idx, (pt[0], pt[1]))
+            assert key not in step_cells
+            step_cells.add(key)
+
+
+def test_seven_mice_split_into_two_pelotons():
+    """Обновление отряда до 7 мышей: baseline автоматически делит отряд на 2 колонны (4+3)."""
+    cells = [[x, y] for x in range(10, 35) for y in range(10, 15)]
+    arena = {
+        "roundId": "sq7",
+        "turnNo": 2,
+        "size": [400, 400],
+        "cells": cells,
+        "walls": [],
+        "mice": [
+            {"id": f"m{i}", "position": [12 + i, 12], "speed": 8, "hp": 100, "facing": "right", "pocket": {}}
+            for i in range(7)
+        ],
+    }
+    st = Strategy("baseline")
+    st.decide(arena)
+    assert len(st._sappers) == 2
+
+
+def test_immune_mouse_ignores_enemy_danger_zone():
+    """Мышь с иммунитетом спавна (8 ходов) не обходит enemy_zone и спокойно забирает монету."""
+    cells = [[x, 5] for x in range(0, 16)]
+    walls = [[x, 4] for x in range(0, 16)] + [[x, 6] for x in range(0, 16)]
+    arena = {
+        "roundId": "imm8",
+        "turnNo": 3,
+        "size": [400, 400],
+        "cells": cells,
+        "walls": walls,
+        "coins": [[10, 5, 1]],
+        "mice": [
+            {"id": "m1", "position": [5, 5], "speed": 8, "hp": 100, "facing": "right",
+             "immunityTurns": 8, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [12, 5], "speed": 8, "hp": 100, "facing": "left",
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"]},
+        ],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1] == [10, 5]

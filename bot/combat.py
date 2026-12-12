@@ -2,7 +2,7 @@
 
 Порядок фаз сервера (docs/rules_original.txt):
   3. Повороты на месте и лечение сыром (+50 HP)
-  4. Атакующие рывки (дальность 8, сапоги +2, boost за сыр +3; голова не поворачивается)
+  4. Атакующие рывки (дальность 11, сапоги +2, boost за сыр +3; голова не поворачивается)
   5. Одновременные удары (спереди 20, сбоку 30, сзади 50; броня поглощает 1 удар)
   7. Обычное движение (убежать от удара в текущем ходу движением нельзя!)
 """
@@ -12,7 +12,7 @@ import os
 from typing import Any
 
 from .pathfinding import bfs_dist, path_from_tree
-from .world import DIRS, Cell, Mouse, World, cell
+from .world import BASE_DASH_RANGE, DIRS, Cell, Mouse, World, cell
 
 COMBAT_ENABLED = os.environ.get("DATS_COMBAT", "1") != "0"
 
@@ -70,7 +70,7 @@ def _incoming_threats(w: World, m: Mouse) -> list[str]:
         stop = (mx - ed[0], my - ed[1])
         if stop in w.walls:
             continue
-        rng = 8 + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
+        rng = BASE_DASH_RANGE + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
         if abs(stop[0] - ep[0]) + abs(stop[1] - ep[1]) > rng:
             continue
         # Проверяем достижимость точки удара в обход известных стен (убирает ложные тревоги через стену).
@@ -146,13 +146,13 @@ def _find_dash(
     if stop in used_stops or stop in w.walls or stop in w.blocked or stop in danger or w.trap_active(stop):
         return None
 
-    base_rng = 8 + (2 if m.has_boots else 0)
+    base_rng = BASE_DASH_RANGE + (2 if m.has_boots else 0)
     max_rng = base_rng + (3 if m.cheese > 0 else 0)
     if abs(stop[0] - m.pos[0]) + abs(stop[1] - m.pos[1]) > max_rng:
         return None
 
     def can_step(c: Cell) -> bool:
-        return w.is_free(c) and c not in danger and not w.trap_active(c)
+        return c != ep and w.is_free(c) and c not in danger and not w.trap_active(c)
 
     if stop == m.pos:
         steps: list[Cell] = []
@@ -196,15 +196,15 @@ def _retaliation_risk(
             continue
         ep = cell(e["position"])
         # Если враг выживет и у него cd == 0 (или cd == 1 на следующем ходу), оцениваем угрозу до stop.
-        rng = 8 + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
+        rng = BASE_DASH_RANGE + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
         dist_m = abs(sx - ep[0]) + abs(sy - ep[1])
         if dist_m > rng + 1:
             continue
         # Для удара в ЭТОМ ходу (cd == 0) враг должен смотреть в нашу полуплоскость;
-        # на следующем ходу (cd == 1) он может повернуться, но берём консервативно только близких (<=5).
+        # на следующем ходу (cd == 1) он может повернуться, но берём консервативно только близких (<=8).
         if cd == 0 and not _in_fov_halfplane(ep, ef, stop):
             continue
-        if cd == 1 and dist_m > 5:
+        if cd == 1 and dist_m > 8:
             continue
         threats.append(ef)
     return _total_damage(threats, m.facing, m.has_armor)
@@ -351,7 +351,7 @@ def plan_attacks(
                 first_ok = (risk == 0 or (e_coins >= 1 and eff_hp <= 60)) if aggression <= 0 else (
                     e_coins >= 2 or eff_hp <= 70
                 )
-                if dmg >= 50 and len(steps) <= (7 if aggression <= 0 else 9) and first_ok:
+                if dmg >= 50 and len(steps) <= (10 if aggression <= 0 else 12) and first_ok:
                     cmds[m.id] = {
                         "id": m.id,
                         "target": eid,
@@ -363,7 +363,7 @@ def plan_attacks(
                 second_ok = (risk == 0 and (eff_hp <= 55 or e_coins >= 2)) if aggression <= 0 else (
                     risk <= nl_risk_cap * 0.6 and (eff_hp <= 65 or e_coins >= 1)
                 )
-                if dmg >= 30 and len(steps) <= 5 and second_ok:
+                if dmg >= 30 and len(steps) <= 7 and second_ok:
                     cmds[m.id] = {
                         "id": m.id,
                         "target": eid,
@@ -387,9 +387,9 @@ def enemy_danger_zone(w: World) -> set[Cell]:
         ex, ey = cell(e["position"])
         ef = str(e.get("facing", ""))
         ed = DIRS.get(ef)
-        for dx in range(-5, 6):
-            for dy in range(-5, 6):
-                if abs(dx) + abs(dy) <= 5:
+        for dx in range(-8, 9):
+            for dy in range(-8, 9):
+                if abs(dx) + abs(dy) <= 8:
                     if ed is None or dx * ed[0] + dy * ed[1] >= 0:
                         zone.add((ex + dx, ey + dy))
     return zone

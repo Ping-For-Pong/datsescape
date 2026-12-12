@@ -41,7 +41,7 @@ FOLLOWER_FRESH_COST = 8.0  # здоровые ведомые идут строг
 WOUNDED_FRESH_COST = 40.0  # раненые/гружёные ведомые практически никогда не сходят с trodden
 PELOTON_SIZE = int(os.environ.get("DATS_PELOTON_SIZE", "5"))  # 5 мышей = 1 колонна (тест), 10 = 2 колонны (финал)
 ESCORT_MIN_DIST = 2  # минимальный зазор колонны за сапёром (избегаем коллизий в узком коридоре)
-ESCORT_MAX_DIST = 10  # максимальная дистанция эскорта позади сапёра
+ESCORT_MAX_DIST = 14  # максимальная дистанция эскорта позади сапёра (под speed=8)
 TRAP_COOLDOWN_COST = 25.0  # штраф даже за временно выключенный люк
 ENEMY_ZONE_COST = 12.0  # усиленный штраф за проход рядом с врагом с готовым рывком
 STUCK_WINDOW = 10  # окно для детекта циклов (2–4 ходовых)
@@ -84,6 +84,7 @@ class Strategy:
         self._frontier: set[Cell] = set()
         self._history: dict[str, list[Cell]] = {}
         self._ends: set[Cell] = set()  # конечные клетки наших мышей на этом ходу
+        self._step_occ: set[tuple[int, Cell]] = set()  # занятость (шаг i, клетка) — анти-коллизия в горлышках!
         self.temp_block: dict[Cell, int] = {}  # клетка -> до какого хода не заходить (столкновения)
         self.ball_block: dict[Cell, int] = {}  # клетка частого шара -> до какого хода ЖЁСТКО исключать из allowed
         self._prev_mice: dict[str, Mouse] = {}
@@ -287,7 +288,7 @@ class Strategy:
                                 w.trodden.add(c)
                         w.mark_trap(tp_path[min(steps, len(tp_path)) - 1], w.turn - 1)
                 continue
-            if path and int(mv.get("requested", -1)) == len(path):
+            if path and 0 <= steps <= len(path) and (int(mv.get("requested", -1)) == len(path) or steps >= 1):
                 walked = path[:steps]
                 if walked:
                     # Промежуточные клетки пути не приходят в arena["cells"] из-за 180° обзора!
@@ -689,14 +690,14 @@ class Strategy:
                 }
                 escort_allowed = allowed - enemy_cells
                 escort_seeds: list[tuple[float, Cell]] = []
-                max_escort_d = ESCORT_MAX_DIST + 6 if enemy_zone else ESCORT_MAX_DIST
+                max_escort_d = ESCORT_MAX_DIST + 10 if enemy_zone else ESCORT_MAX_DIST
                 for c in trodden_allowed:
                     if c in enemy_cells:
                         continue
                     d = abs(c[0] - sx) + abs(c[1] - sy)
                     if ESCORT_MIN_DIST <= d <= max_escort_d:
                         # Предпочитаем ~4 клетки позади сапёра и строго ВНЕ зоны рывка врага!
-                        en_pen = 200.0 if c in enemy_zone else 0.0
+                        en_pen = 400.0 if c in enemy_zone else 0.0
                         escort_seeds.append((abs(d - 4) * 1.5 + d * 0.2 + en_pen, c))
                 if not escort_seeds:
                     safe_tr = [c for c in trodden_allowed if c not in enemy_cells]
@@ -777,14 +778,17 @@ class Strategy:
             if w.items.get(m.pos) == "bags":
                 self._checked_bags.setdefault(m.id, set()).add(m.pos)
 
-        danger = w.ball_danger()
+        danger = w.ball_danger(horizon=1)
+        danger_next = w.ball_danger(horizon=2)
         active_traps = {c for c in w.traps if w.trap_active(c)}
         trap_all = set(w.traps)
         trodden = w.trodden - trap_all
         ball_blocked = {c for c, until in self.ball_block.items() if until >= w.turn}
         temp_blocked = {c for c, until in self.temp_block.items() if until >= w.turn} | ball_blocked
         soft_danger = danger | temp_blocked
-        enemy_zone = enemy_danger_zone(w)
+        # При 8-ходовом иммунитете после спавна не тратим время на обход врагов, пока все мыши неуязвимы!
+        all_immune = bool(w.mice) and all(m.immunity_turns > 0 for m in w.mice)
+        enemy_zone = set() if all_immune else enemy_danger_zone(w)
 
         def safe(c: Cell) -> bool:
             return w.is_free(c) and c not in danger and c not in active_traps
@@ -888,6 +892,7 @@ class Strategy:
             attack_cmds = plan_attacks(w, w.mice, danger, aggression=self.profile.combat_aggression)
 
         self._ends = set()
+        self._step_occ = set()
         claimed: set[Cell] = set()
         commands: list[dict] = []
         next_turned: set[str] = set()
@@ -931,15 +936,19 @@ class Strategy:
                 cmd = ball_hunt(w, m, safe, danger)
             if cmd is None:
                 field = mouse_fields[m.id]
+                m_enemy_zone = set() if m.immunity_turns > 0 else enemy_zone
                 cmd = self._decide_mouse(
-                    m, field, danger, active_traps, trap_all, temp_blocked, enemy_zone, claimed, eta[m.id],
+                    m, field, danger, active_traps, trap_all, temp_blocked, m_enemy_zone, claimed, eta[m.id],
                     allowed, trodden, usable_fr, exit_cells, reachable_exits,
                     is_sapper=(m.id in sapper_ids),
                     is_sheltered=(m.id in sheltered_ids),
                     sapper_pos=sapper_pos_map.get(m.id),
+                    danger_next=danger_next,
                 )
             if cmd:
                 if cmd.get("path"):
+                    for step_idx, pt in enumerate(cmd["path"]):
+                        self._step_occ.add((step_idx, tuple(pt)))
                     self._ends.add(tuple(cmd["path"][-1]))
                 else:
                     self._ends.add(m.pos)
@@ -979,6 +988,7 @@ class Strategy:
         is_sapper: bool = True,
         is_sheltered: bool = False,
         sapper_pos: Cell | None = None,
+        danger_next: set[Cell] | None = None,
     ) -> dict | None:
         w = self.world
         pot, nxt, src = field
@@ -1058,7 +1068,9 @@ class Strategy:
 
         # 1. Умный подбор добычи по пути с точным расчётом крюка через глобальный потенциал pot!
         if not tight_home:
-            best_loot = self._pick_loot(m, local_dist, pot, going_home, claimed, detour_mult=detour_mult)
+            best_loot = self._pick_loot(
+                m, local_dist, pot, going_home, claimed, detour_mult=detour_mult, danger_next=danger_next
+            )
             if best_loot is not None:
                 cmd = self._go_from_tree(m, local_tree, best_loot, claimed)
                 if cmd is not None:
@@ -1104,6 +1116,11 @@ class Strategy:
         )
         if hold_behind_sapper and not reachable_exits and m.pos not in danger and m.pos not in active_traps:
             if m.pos in enemy_zone:
+                enemy_cells = {
+                    (int(e["position"][0]), int(e["position"][1]))
+                    for e in w.enemies
+                    if e.get("position") is not None
+                }
                 safe_retreats = [
                     c
                     for c in local_tree
@@ -1112,6 +1129,7 @@ class Strategy:
                     and c not in enemy_zone
                     and c not in danger
                     and c not in self._ends
+                    and not (enemy_cells and any(pt in enemy_cells for pt in path_from_tree(local_tree, c)))
                 ]
                 if safe_retreats:
                     target = min(safe_retreats, key=local_dist.__getitem__)
@@ -1174,6 +1192,7 @@ class Strategy:
         going_home: bool,
         claimed: set[Cell],
         detour_mult: float = 1.0,
+        danger_next: set[Cell] | None = None,
     ) -> Cell | None:
         """Выбираем самую выгодную добычу по отношению ценность / реальный крюк."""
         w = self.world
@@ -1187,7 +1206,7 @@ class Strategy:
 
         def evaluate(c: Cell, val: float, max_detour: float) -> None:
             nonlocal best_cell, best_score
-            if val <= 0 or c in claimed:
+            if val <= 0 or c in claimed or (danger_next is not None and c in danger_next):
                 return
             d = local_dist.get(c)
             if d is None or d <= 0:
@@ -1274,6 +1293,7 @@ class Strategy:
         is_sapper: bool = True,
         is_sheltered: bool = False,
         sapper_pos: Cell | None = None,
+        danger_next: set[Cell] | None = None,
     ) -> dict | None:
         """Идём по глобальному полю потенциалов к выходу или лучшей границе + пробиваем неизвестность."""
         w = self.world
@@ -1545,10 +1565,15 @@ class Strategy:
         return cmd
 
     def _finalize_path(self, m: Mouse, path: list[Cell], claimed: set[Cell]) -> dict | None:
-        """Обрезает конфликтную конечную клетку, чтобы две наши мыши не спорили за одну точку."""
-        while path and path[-1] in self._ends:
-            path.pop()
-        if not path:
+        """Обрезает пошаговые и конечные коллизии, чтобы две наши мыши не замирали на одном шаге."""
+        p = list(path)
+        for idx, c in enumerate(p):
+            if (idx, c) in self._step_occ:
+                p = p[:idx]
+                break
+        while p and p[-1] in self._ends:
+            p.pop()
+        if not p:
             return None
-        claimed.add(path[-1])
-        return {"id": m.id, "path": [list(c) for c in path]}
+        claimed.add(p[-1])
+        return {"id": m.id, "path": [list(c) for c in p]}
