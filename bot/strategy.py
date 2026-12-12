@@ -1,16 +1,9 @@
-"""Простая агрессивная стратегия «Волчья стая» (Wolfpack Hunter).
+"""Стратегия «Кольцевой каток»: плотная стая охотится на внешнем кольце.
 
-Принцип — максимум простоты и агрессии:
-1. БЬЁМ СРАЗУ: любая мышь, достающая врага рывком, атакует (приоритет — фокус-убийства на +1 очко
-   и мешок лута, затем ослабление с фланга/спины).
-2. ПРЕСЛЕДУЕМ СТАЕЙ: все 5 мышей держатся единым кулаком и сворачивают на любого видимого или
-   недавно замеченного врага (память 8 ходов), заходя с разных флангов под фокус-убийство.
-3. СОБИРАЕМ ДОБЫЧУ И ИДЁМ В ЦЕНТР: забираем мешки убитых, монеты, кепки/броню/сапоги и сыр;
-   между боями вся стая идёт одним полем потенциалов к центру 5×5 (туда стекаются все враги и монеты).
-4. СДАЁМ НАГРАБЛЕННОЕ: дойдя до центра 5×5 с монетами, сдаём их сразу на свободные клетки (+15/монета);
-   если мышь пустая рядом с центром — патрулирует подступы и ловит чужих курьеров.
-5. СВЕЖАЯ СТАЯ: если осталось 1–2 пустые мыши и врагов рядом нет — быстро отзываем, чтобы через 5 ходов
-   выйти полным кулаком из 5 мышей по 100 HP.
+1. Семь мышей держатся группой и фокусируют доступных врагов.
+2. Раненые лечатся сыром; стая не уходит глубоко в лабиринт за монетами.
+3. Подбираем рядом лежащие сыр, броню, сапоги и мешки, монеты — только без крюка.
+4. Не отзываем отряд без крайней необходимости; одиночную раненую мышь можно отозвать.
 """
 from __future__ import annotations
 
@@ -49,6 +42,8 @@ IGNORED_FRONTIER_TTL = 20
 EXIT_MARGIN = 15
 UNKNOWN_EXIT_ETA = 40.0
 INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.2"))
+RING_PATROL = os.environ.get("DATS_RING_PATROL", "1") != "0"
+RING_TARGET_DEPTH = 10.0
 BRANCH_LOYALTY_BONUS = 28.0  # не бросаем открытую ветку перед носом ради разворота назад без явного выигрыша
 BRANCH_LOYALTY_TTL = 20
 BRANCH_NEAR_RADIUS = 4
@@ -63,7 +58,8 @@ class Strategy:
         self.world = World()
         self.ring = RingRunner()
         self.expedition = Expedition()
-        self.mode = "normal"
+        self.mode = "ring"
+        self._ring_dir: int = 1
         self.last_paths: dict[str, list[Cell]] = {}
         self.last_dash_paths: dict[str, list[Cell]] = {}
         self.want_recall = False
@@ -392,6 +388,36 @@ class Strategy:
     ) -> list[tuple[float, Cell]]:
         w = self.world
         seeds: list[tuple[float, Cell]] = []
+        if RING_PATROL and self.mode == "ring" and exit_cell is not None and w.map_size is not None and w.mice:
+            cx, cy = w.map_size[0] // 2, w.map_size[1] // 2
+            radius = float(min(cx, cy))
+            pack_x = sum(m.pos[0] for m in w.mice) / len(w.mice)
+            pack_y = sum(m.pos[1] for m in w.mice) / len(w.mice)
+            theta = math.atan2(pack_y - cy, pack_x - cx) + self._ring_dir * 0.22
+            target_r = max(40.0, radius - RING_TARGET_DEPTH)
+            tx, ty = cx + target_r * math.cos(theta), cy + target_r * math.sin(theta)
+            candidates = {f for f in usable_fr if f in allowed}
+            candidates.update(
+                c for c in allowed
+                if math.hypot(c[0] - cx, c[1] - cy) >= radius - 24.0
+            )
+            ranked = sorted(
+                candidates,
+                key=lambda c: (
+                    math.hypot(c[0] - tx, c[1] - ty) * 2.5
+                    + max(0.0, (radius - 22.0) - math.hypot(c[0] - cx, c[1] - cy)) * 3.5
+                ),
+            )
+            seeds = [
+                (
+                    math.hypot(c[0] - tx, c[1] - ty) * 2.5
+                    + max(0.0, (radius - 22.0) - math.hypot(c[0] - cx, c[1] - cy)) * 3.5,
+                    c,
+                )
+                for c in ranked[:15]
+            ]
+            if seeds:
+                return seeds
         if reachable_exits:
             for ec in reachable_exits:
                 seeds.append((0.0, ec))
@@ -508,6 +534,8 @@ class Strategy:
 
         exp_before = self.expedition.number
         self.expedition.update(w, eta, ROUND_TURNS)
+        if self.expedition.number != exp_before:
+            self._ring_dir = 1 if self.expedition.number % 2 == 1 else -1
         if self.expedition.number != exp_before and w.spawn_points:
             self._free_own_spawn(w.spawn_points[-1])
             allowed, reachable_exits = build_allowed()
@@ -543,15 +571,19 @@ class Strategy:
             for m in w.mice
         )
         all_wounded = bool(w.mice) and all(m.hp <= LOW_HP and m.immunity_turns == 0 for m in w.mice)
-        runner = self.ring.pick(w) if self.mode == "ring" else None
-        # Не отзываем, пока рядом есть враги И мы способны их дорезать; но в меньшинстве или с раненым огрызком
-        # сразу отзываем, чтобы не дарить врагам бесплатные киллы и быстрее выйти полным отрядом 5×100 HP!
+        runner = self.ring.pick(w) if self.mode == "ring" and not RING_PATROL else None
+        # В режиме кольца отзыв дополнительно ограничен одной раненой мышью без сыра.
         keep_fighting = enemy_nearby and not outnumbered and not all_wounded
-        self.want_recall = bool(self.expedition.recall_now and runner is None and not keep_fighting)
+        if RING_PATROL and self.mode == "ring":
+            turns_left = ROUND_TURNS - w.turn
+            recall_allowed = len(w.mice) == 1 and w.mice[0].hp <= 50 and w.mice[0].cheese == 0 and turns_left > 150
+        else:
+            recall_allowed = runner is None
+        self.want_recall = bool(self.expedition.recall_now and recall_allowed and not keep_fighting)
 
         # --- ШАГ 1: АТАКУЮЩИЕ РЫВКИ СТАИ (ПРИОРИТЕТ №1!) ---
         attack_cmds: dict[str, dict] = {}
-        if self.mode == "normal":
+        if self.mode == "normal" or (RING_PATROL and self.mode == "ring"):
             attack_cmds, est_kills = plan_attacks(w, w.mice, danger)
             if attack_cmds:
                 self.stats["attacks"] += len(attack_cmds)
@@ -575,7 +607,7 @@ class Strategy:
                 p = attack_cmds[m.id].get("path") or []
                 self._ends.add(tuple(p[-2]) if len(p) >= 2 else m.pos)
                 continue
-            if self.mode == "normal":
+            if self.mode == "normal" or (RING_PATROL and self.mode == "ring"):
                 if (m.hp <= HEAL_BELOW and m.cheese > 0) or (m.hp <= 75 and m.cheese >= 2):
                     pre_cmds[m.id] = {"id": m.id, "heal": 1}
                     self._ends.add(m.pos)
@@ -593,14 +625,35 @@ class Strategy:
 
         # Сначала ходят мыши ближе к врагам/выходу — меньше заторов.
         ordered = sorted(w.mice, key=lambda m: pot.get(m.pos, 9999.0))
+        pack_center = (
+            (sum(m.pos[0] for m in w.mice) / len(w.mice), sum(m.pos[1] for m in w.mice) / len(w.mice))
+            if w.mice else None
+        )
         for m in ordered:
             if m.id in pre_cmds:
                 commands.append(pre_cmds[m.id])
                 continue
             cmd = None
-            if runner is not None and m.id == runner.id and self.ring.still_running(w):
+            if RING_PATROL and self.mode == "ring" and pack_center is not None and math.hypot(
+                m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]
+            ) > 14.0:
+                safe_cells = [c for c in allowed if w.is_free(c) and c not in danger and c not in active_traps]
+                if safe_cells:
+                    cohesion_tree, _ = bfs_dist(
+                        m.pos,
+                        lambda c: c in allowed and c not in danger and c not in active_traps,
+                        max_dist=40,
+                    )
+                    target = min(
+                        (c for c in safe_cells if c in cohesion_tree),
+                        key=lambda c: math.hypot(c[0] - pack_center[0], c[1] - pack_center[1]),
+                        default=None,
+                    )
+                    if target is not None:
+                        cmd = self._go_from_tree(m, cohesion_tree, target, claimed)
+            if cmd is None and runner is not None and m.id == runner.id and self.ring.still_running(w):
                 cmd = self.ring.command(w, m, safe_simple)
-            elif self.mode == "balls":
+            elif cmd is None and self.mode == "balls":
                 cmd = ball_hunt(w, m, safe_simple, danger)
             if cmd is None:
                 m_pot, m_nxt, m_src = (
@@ -883,7 +936,8 @@ class Strategy:
 
         if m.coins < m.coin_capacity:
             for c, amt in w.coins.items():
-                evaluate(c, min(amt, m.coin_capacity - m.coins) * 15.0, 16.0)
+                coin_detour = 2.0 if RING_PATROL and self.mode == "ring" else 16.0
+                evaluate(c, min(amt, m.coin_capacity - m.coins) * 15.0, coin_detour)
 
         checked = self._checked_bags.get(m.id, set())
         for c, kind in w.items.items():

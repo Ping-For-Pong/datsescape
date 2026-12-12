@@ -26,12 +26,15 @@ from .genome import Genome
 from .policy import MLStrategy
 
 log = logging.getLogger("ml.train")
-DEFAULT_STATE_DIR = Path("ml") / "checkpoints"
+DEFAULT_STATE_DIR = Path("ml") / "checkpoints_ring"
 
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Онлайн-нейроэволюция для DatsEscape")
-    p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Папка чекпоинтов (по умолчанию ml/checkpoints)")
+    p.add_argument(
+        "--state-dir", type=Path, default=DEFAULT_STATE_DIR,
+        help="Папка чекпоинтов (по умолчанию ml/checkpoints_ring)",
+    )
     p.add_argument("--eval-best", action="store_true", help="Играть только лучшим геномом без мутаций")
     p.add_argument("--status", action="store_true", help="Показать таблицу лучших геномов и выйти")
     p.add_argument("--max-generations", type=int, default=0, help="Остановиться после N поколений (0 = бесконечно)")

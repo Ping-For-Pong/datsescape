@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,8 @@ STUCK_WINDOW = 8
 IGNORED_FRONTIER_TTL = 20
 EXIT_MARGIN = 15
 UNKNOWN_EXIT_ETA = 40.0
+RING_PATROL = os.environ.get("DATS_RING_PATROL", "1") != "0"
+RING_TARGET_DEPTH = 10.0
 
 
 def manhattan(a: Cell, b: Cell) -> int:
@@ -94,31 +97,22 @@ def compute_fitness(
     turns: int = 100,
     coin_depth: float = 0.0,
 ) -> tuple[float, float]:
-    """Вычисляет (реальные_очки_игры, fitness_для_эволюции).
-
-    Учитывает:
-    - реальные очки (15/монета, 1/эвакуация, 1/убийство) с реальным штрафом за ловушки (ceil(S*0.005*L)),
-    - темп набора очков за время (очки / ход), чтобы за 900 ходов выжимать максимум,
-    - прямой штраф за ловушки (берегут HP и не режут общий счёт раунда),
-    - shaping за доставку монет ближе к центру (coin_depth -> эвакуации).
-    """
+    """Вычисляет реальные очки и fitness по штрафу за погибших и отозванных мышей."""
     gross = 15.0 * coins_evacuated + 1.0 * evacuated + 1.0 * kills
-    trap_loss = float(math.ceil(gross * 0.005 * traps)) if (gross > 0 and traps > 0) else 0.0
-    real_points = max(0.0, gross - trap_loss)
+    lost = deaths + recalls
+    loss_penalty = float(math.ceil(gross * 0.005 * lost)) if gross > 0 and lost > 0 else 0.0
+    real_points = max(0.0, gross - loss_penalty)
     eff_turns = max(30, turns)
-    pace_bonus = (real_points / eff_turns) * 85.0
+    pace_bonus = (real_points / eff_turns) * 90.0
+    kd_ratio = kills / max(1, lost)
     fitness = (
-        15.0 * coins_evacuated
-        + 1.5 * evacuated
-        + 2.0 * kills
+        real_points
+        + 1.2 * kills
         + pace_bonus
-        + 0.15 * hits
-        + 0.30 * coins_looted
-        + 1.20 * coin_depth
-        + 0.03 * inward_progress
-        - 0.45 * traps
-        - 0.65 * deaths
-        - 0.15 * recalls
+        + 2.5 * min(kd_ratio, 3.0)
+        + 0.12 * hits
+        - 1.10 * deaths
+        - 0.70 * recalls
     )
     return real_points, fitness
 
@@ -132,6 +126,7 @@ class MLStrategy:
         self.world = World()
         self.expedition = Expedition()
         self.want_recall = False
+        self._ring_dir = 1
         self.last_paths: dict[str, list[Cell]] = {}
         self.last_dash_paths: dict[str, list[Cell]] = {}
         self._last_dash_targets: dict[str, str] = {}
@@ -234,6 +229,7 @@ class MLStrategy:
     def _start_expedition(self, round_id: str, turn: int) -> None:
         self._exp_active = True
         self._exp_no += 1
+        self._ring_dir = 1 if self._exp_no % 2 == 1 else -1
         self._exp_round = round_id
         self._exp_start_turn = turn
         self._exp_turns = 0
@@ -739,6 +735,28 @@ class MLStrategy:
     ) -> list[tuple[float, Cell]]:
         inward_k = self.genome.genes["inward_k"]
         seeds: list[tuple[float, Cell]] = []
+        w = self.world
+        if RING_PATROL and exit_cell is not None and w.map_size is not None and w.mice:
+            cx, cy = w.map_size[0] // 2, w.map_size[1] // 2
+            radius = float(min(cx, cy))
+            pack_x = sum(m.pos[0] for m in w.mice) / len(w.mice)
+            pack_y = sum(m.pos[1] for m in w.mice) / len(w.mice)
+            theta = math.atan2(pack_y - cy, pack_x - cx) + self._ring_dir * 0.22
+            target_r = max(40.0, radius - RING_TARGET_DEPTH)
+            tx, ty = cx + target_r * math.cos(theta), cy + target_r * math.sin(theta)
+            candidates = {f for f in usable_fr if f in allowed}
+            candidates.update(
+                c for c in allowed
+                if math.hypot(c[0] - cx, c[1] - cy) >= radius - 24.0
+            )
+
+            def ring_cost(c: Cell) -> float:
+                r_cell = math.hypot(c[0] - cx, c[1] - cy)
+                return math.hypot(c[0] - tx, c[1] - ty) * 2.5 + max(0.0, radius - 22.0 - r_cell) * 3.5
+
+            seeds = [(ring_cost(c), c) for c in sorted(candidates, key=ring_cost)[:15]]
+            if seeds:
+                return seeds
         if reachable_exits:
             for ec in reachable_exits:
                 seeds.append((0.0, ec))
@@ -955,7 +973,16 @@ class MLStrategy:
             and (ROUND_TURNS - w.turn) > 120
         )
         keep_fighting = enemy_nearby and not outnumbered and not all_wounded
-        self.want_recall = bool((self.expedition.recall_now or extra_recall) and not keep_fighting)
+        if RING_PATROL:
+            lone_wounded = (
+                len(w.mice) == 1
+                and w.mice[0].hp <= 50
+                and w.mice[0].cheese == 0
+                and ROUND_TURNS - w.turn > 150
+            )
+            self.want_recall = bool((self.expedition.recall_now or extra_recall) and lone_wounded)
+        else:
+            self.want_recall = bool((self.expedition.recall_now or extra_recall) and not keep_fighting)
 
         attack_cmds = self._plan_attacks_ml(danger)
         self._ends = set()
@@ -996,7 +1023,29 @@ class MLStrategy:
             if m.id in pre_cmds:
                 commands.append(pre_cmds[m.id])
                 continue
-            is_courier = m.coins >= courier_coins or m.coins >= m.coin_capacity
+            if RING_PATROL and pack_center is not None and math.hypot(
+                m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]
+            ) > 14.0:
+                cohesion_tree, _ = bfs_dist(
+                    m.pos,
+                    lambda c: c in allowed and c not in danger and c not in active_traps and c not in temp_blocked,
+                    max_dist=40,
+                )
+                safe_cells = [
+                    c for c in cohesion_tree
+                    if c != m.pos and c not in self._ends and c not in danger_next and w.is_free(c)
+                ]
+                target = min(
+                    safe_cells,
+                    key=lambda c: math.hypot(c[0] - pack_center[0], c[1] - pack_center[1]),
+                    default=None,
+                )
+                cmd = self._go_from_tree(m, cohesion_tree, target, claimed) if target is not None else None
+                if cmd is not None:
+                    self._ends.add(tuple(cmd["path"][-1]))
+                    commands.append(cmd)
+                    continue
+            is_courier = not RING_PATROL and (m.coins >= courier_coins or m.coins >= m.coin_capacity)
             is_cautious = m.hp <= low_combat_hp + 5 or is_courier
             if is_cautious and wounded_field is not None:
                 m_pot, m_nxt, m_src = wounded_field
@@ -1086,11 +1135,14 @@ class MLStrategy:
 
         local_tree, local_dist = dijkstra_dist(m.pos, passable, local_cost, max_cost=max(18.0, loot_radius) * fresh)
         evac_coins_min = int(round(g["evac_coins_min"]))
-        tight_home = m.coins > 0 and turns_left < eta + EXIT_MARGIN
-        full_home = (m.coins >= m.coin_capacity or m.coins >= evac_coins_min + 3) and bool(reachable_exits)
+        tight_home = not RING_PATROL and m.coins > 0 and turns_left < eta + EXIT_MARGIN
+        full_home = not RING_PATROL and (
+            (m.coins >= m.coin_capacity or m.coins >= evac_coins_min + 3) and bool(reachable_exits)
+        )
 
         avoid_empty_exit = (
-            bool(reachable_exits)
+            not RING_PATROL
+            and bool(reachable_exits)
             and m.coins < evac_coins_min
             and not self.expedition.returning
             and turns_left > 60
@@ -1098,7 +1150,9 @@ class MLStrategy:
         )
 
         # 1. Мгновенная сдача монет на свободную клетку зоны 5×5 (безусловный максимум очков!)
-        want_evac_now = m.coins >= evac_coins_min or self.expedition.returning or turns_left <= 60
+        want_evac_now = not RING_PATROL and (
+            m.coins >= evac_coins_min or self.expedition.returning or turns_left <= 60
+        )
         if reachable_exits and not avoid_empty_exit and want_evac_now:
             evac_cands: list[tuple[float, int, Cell]] = []
             for ec in reachable_exits:
@@ -1249,7 +1303,7 @@ class MLStrategy:
         needs_gear = not (m.has_boots and m.has_belt and m.has_cap and m.has_armor)
         best: tuple[Cell, float] | None = None
 
-        def evaluate(c: Cell, val: float) -> None:
+        def evaluate(c: Cell, val: float, item_max_detour: float | None = None) -> None:
             nonlocal best
             if val <= 0 or c in claimed or c in danger_next:
                 return
@@ -1257,7 +1311,8 @@ class MLStrategy:
             if d is None or d <= 0 or d > max_range:
                 return
             detour = (d + pot[c] - base_pot) if (base_pot is not None and c in pot) else d
-            if detour > detour_limit:
+            allowed_detour = detour_limit if item_max_detour is None else min(detour_limit, item_max_detour)
+            if detour > allowed_detour:
                 return
             score = val / (2.0 + max(0.0, detour))
             if best is None or score > best[1]:
@@ -1266,14 +1321,14 @@ class MLStrategy:
         if m.coins < m.coin_capacity:
             cv = g["coin_value"]
             for c, amt in w.coins.items():
-                evaluate(c, min(amt, m.coin_capacity - m.coins) * cv)
+                evaluate(c, min(amt, m.coin_capacity - m.coins) * cv, 2.0 if RING_PATROL else None)
 
         checked = self._checked_bags.get(m.id, set())
         bv = g["bag_value"]
         for c, kind in w.items.items():
             if kind == "bags":
                 if c not in checked and (m.coins < m.coin_capacity or needs_gear or m.cheese < m.cheese_capacity):
-                    evaluate(c, bv)
+                    evaluate(c, bv * (1.25 if RING_PATROL else 1.0))
             else:
                 have = (
                     (kind == "boots" and m.has_boots)
@@ -1282,10 +1337,13 @@ class MLStrategy:
                     or (kind == "caps" and m.has_cap)
                 )
                 if not have:
-                    evaluate(c, bv * (1.15 if kind == "caps" else 0.85))
+                    item_value = bv * (1.15 if kind == "caps" else 0.85)
+                    evaluate(c, item_value * (1.25 if RING_PATROL else 1.0))
 
         if m.cheese < m.cheese_capacity:
             ch_val = g["cheese_value"] * (1.0 if m.cheese == 0 else 0.5)
+            if RING_PATROL:
+                ch_val *= 1.25
             for c in w.cheese:
                 evaluate(c, ch_val)
 

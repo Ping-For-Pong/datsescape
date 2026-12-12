@@ -1,11 +1,21 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from bot.pathfinding import astar, bfs_all, is_valid_path, path_from_tree
 from bot.strategy import Strategy
 from bot.world import World
 
 ARENA = json.loads((Path(__file__).parent / "fixtures" / "arena_synthetic.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture(autouse=True)
+def _use_normal_mode_for_legacy_unit_tests(monkeypatch):
+    import bot.modes as modes
+
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setenv("DATS_MODE", "normal")
 
 
 def test_world_parses_arena():
@@ -35,6 +45,14 @@ def test_path_validation():
     assert is_valid_path((10, 7), [(11, 7), (12, 7), (12, 8)], 5)
     assert not is_valid_path((10, 7), [(11, 8)], 5)  # диагональ
     assert not is_valid_path((0, 0), [(i, 0) for i in range(1, 7)], 5)  # длиннее speed
+
+
+def test_read_mode_defaults_to_ring_patrol(monkeypatch):
+    import bot.modes as modes
+
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.delenv("DATS_MODE", raising=False)
+    assert modes.read_mode() == "ring"
 
 
 def test_strategy_goes_for_coin_and_heals():
@@ -84,7 +102,9 @@ def test_ring_mode_runner_moves_along_ring(monkeypatch):
     import math
 
     import bot.modes as modes
+    import bot.strategy as strategy_module
     monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setattr(strategy_module, "RING_PATROL", False)
     monkeypatch.setenv("DATS_MODE", "ring")
     st = Strategy()
     cmds = {c["id"]: c for c in st.decide(_ring_arena())}

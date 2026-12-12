@@ -98,22 +98,48 @@ def test_ml_strategy_runs_on_real_arena_fixture():
     assert len(cmds) > 0
 
 
-def test_compute_fitness_penalizes_traps_and_rewards_tempo_and_coin_depth():
-    # Быстрый поход (119 ходов, 10 убийств) должен цениться выше медленного (246 ходов, 6 убийств)
+def test_compute_fitness_uses_deaths_recalls_tempo_and_kd():
+    # Быстрый поход с большим числом убийств ценится выше медленного.
     _, fast_fit = compute_fitness(10, 20, 0, 0, 0, 3, 2, 50.0, traps=4, turns=119, coin_depth=0.0)
     _, slow_fit = compute_fitness(6, 18, 0, 0, 6, 5, 0, 280.0, traps=10, turns=246, coin_depth=2.0)
     assert fast_fit > slow_fit
 
-    # Ловушки уменьшают и реальные очки (ceil(S*0.005*L)), и fitness
-    pts_clean, fit_clean = compute_fitness(20, 30, 0, 0, 0, 2, 0, 80.0, traps=0, turns=100)
-    pts_traps, fit_traps = compute_fitness(20, 30, 0, 0, 0, 2, 0, 80.0, traps=20, turns=100)
-    assert pts_traps < pts_clean
-    assert fit_traps < fit_clean
+    # Штраф сервера зависит от числа погибших и отозванных, но не от ловушек.
+    clean_points, clean_fit = compute_fitness(200, 30, 0, 0, 0, 0, 0, 80.0, traps=0, turns=100)
+    lost_points, lost_fit = compute_fitness(200, 30, 0, 0, 0, 2, 1, 80.0, traps=0, turns=100)
+    trap_points, trap_fit = compute_fitness(200, 30, 0, 0, 0, 0, 0, 80.0, traps=20, turns=100)
+    assert lost_points < clean_points
+    assert lost_fit < clean_fit
+    assert (trap_points, trap_fit) == (clean_points, clean_fit)
 
-    # Продвижение с монетами к центру (coin_depth) даёт положительный градиент
-    _, fit_no_cd = compute_fitness(2, 5, 0, 0, 4, 3, 0, 100.0, traps=2, turns=100, coin_depth=0.0)
-    _, fit_cd = compute_fitness(2, 5, 0, 0, 4, 3, 0, 100.0, traps=2, turns=100, coin_depth=3.0)
-    assert fit_cd > fit_no_cd
+    # При одинаковых остальных показателях лучший K/D получает больший fitness.
+    _, high_kd_fit = compute_fitness(10, 5, 0, 0, 0, 2, 0, 0.0, turns=100)
+    _, low_kd_fit = compute_fitness(10, 5, 0, 0, 0, 8, 0, 0.0, turns=100)
+    assert high_kd_fit > low_kd_fit
+
+
+def test_ml_ring_patrol_seeds_stay_in_the_outer_ring_when_no_frontiers_remain():
+    from bot.world import Mouse
+
+    st = MLStrategy(Genome.baseline("g000"))
+    st.world.map_size = (100, 100)
+    st.world.mice = [Mouse(
+        id=f"m{i}", pos=(85, 50 + i), facing="left", speed=5, hp=100,
+        coins=0, cheese=0, equipment={}, raw={},
+    ) for i in range(7)]
+    allowed = {
+        (x, y)
+        for x in range(100)
+        for y in range(100)
+        if ((x - 50) ** 2 + (y - 50) ** 2) ** 0.5 >= 26
+    }
+
+    seeds = st._make_seeds((50, 50), allowed, [], set())
+
+    assert seeds
+    assert len(seeds) <= 15
+    assert all(cell in allowed for _, cell in seeds)
+    assert all(((cell[0] - 50) ** 2 + (cell[1] - 50) ** 2) ** 0.5 >= 26 for _, cell in seeds)
 
 
 def test_genome_from_dict_backwards_compatible_with_old_checkpoints():
