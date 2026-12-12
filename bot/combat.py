@@ -2,7 +2,7 @@
 
 Порядок фаз сервера (docs/RULES.md):
   3. Повороты на месте и лечение сыром (+50 HP)
-  4. Атакующие рывки (дальность 8, сапоги +2, boost за сыр +3; голова не поворачивается)
+  4. Атакующие рывки (дальность 11, сапоги +2, boost за сыр +3; голова не поворачивается)
   5. Одновременные удары (спереди 20, сбоку 30, сзади 50; броня поглощает 1 удар)
   7. Обычное движение (последний шаг поворачивает голову в сторону шага)
 """
@@ -12,7 +12,7 @@ import os
 from typing import Any
 
 from .pathfinding import bfs_dist, path_from_tree
-from .world import DIRS, Cell, Mouse, World, cell
+from .world import BASE_DASH_RANGE, DIRS, Cell, Mouse, World, cell
 
 COMBAT_ENABLED = os.environ.get("DATS_COMBAT", "1") != "0"
 
@@ -70,7 +70,7 @@ def _incoming_threats(w: World, m: Mouse) -> list[str]:
         stop = (mx - ed[0], my - ed[1])
         if stop in w.walls:
             continue
-        rng = 8 + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
+        rng = BASE_DASH_RANGE + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
         if abs(stop[0] - ep[0]) + abs(stop[1] - ep[1]) > rng:
             continue
         _, dist = bfs_dist(ep, lambda c: c not in w.walls, max_dist=rng)
@@ -133,7 +133,7 @@ def _find_dash(
     if stop in used_stops or stop in w.walls or stop in w.blocked or stop in danger or w.trap_active(stop):
         return None
 
-    base_rng = 8 + (2 if m.has_boots else 0)
+    base_rng = BASE_DASH_RANGE + (2 if m.has_boots else 0)
     max_rng = base_rng + (3 if m.cheese > 0 else 0)
     if abs(stop[0] - m.pos[0]) + abs(stop[1] - m.pos[1]) > max_rng:
         return None

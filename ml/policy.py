@@ -10,10 +10,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bot.combat import _enemy_coins, _eq_has, _find_dash, defense_command, plan_chase, strike_damage
+from bot.combat import (
+    _enemy_cheese,
+    _enemy_coins,
+    _eq_has,
+    _find_dash,
+    _in_fov_halfplane,
+    defense_command,
+    plan_chase,
+    strike_damage,
+)
 from bot.expedition import Expedition
 from bot.pathfinding import bfs_dist, dijkstra_dist, multi_source_dijkstra, path_from_tree
-from bot.world import DIRS, VEC_TO_DIR, Cell, Mouse, World, cell, neighbors
+from bot.world import BASE_DASH_RANGE, DIRS, VEC_TO_DIR, Cell, Mouse, World, cell, neighbors
 
 from .genome import Genome, TinyMLP
 
@@ -36,6 +45,40 @@ RING_TARGET_DEPTH = 10.0
 
 def manhattan(a: Cell, b: Cell) -> int:
     return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _retaliation_risk(
+    world: World, mouse: Mouse, stop: Cell, target_id: str, target_dies: bool
+) -> int:
+    """Estimate enemy strike damage to a mouse after its dash ends at ``stop``."""
+    if mouse.immunity_turns > 0:
+        return 0
+
+    damages: list[int] = []
+    for enemy in world.enemies:
+        if target_dies and str(enemy.get("id")) == target_id:
+            continue
+        cooldown = int(enemy.get("dashCooldown", 0) or 0)
+        if cooldown > 1 or enemy.get("position") is None:
+            continue
+        facing = str(enemy.get("facing", ""))
+        if facing not in DIRS:
+            continue
+        enemy_pos = cell(enemy["position"])
+        distance = manhattan(stop, enemy_pos)
+        attack_range = BASE_DASH_RANGE + (2 if _eq_has(enemy, "boots") else 0) + (3 if _enemy_cheese(enemy) > 0 else 0)
+        if distance > attack_range + 1:
+            continue
+        if cooldown == 0 and not _in_fov_halfplane(enemy_pos, facing, stop):
+            continue
+        if cooldown == 1 and distance > 5:
+            continue
+        damages.append(strike_damage(facing, mouse.facing))
+
+    damages.sort(reverse=True)
+    if mouse.has_armor:
+        damages = damages[1:]
+    return sum(damages)
 
 
 @dataclass
@@ -563,18 +606,27 @@ class MLStrategy:
                 options.append((m, steps, need_boost, dmg))
             if not options:
                 continue
-            options.sort(key=lambda o: (-o[3], o[2], len(o[1])))
-            if e_armor and len(options) >= 2:
-                weakest = min(options, key=lambda o: (o[3], o[2]))
-                ordered_opts = [weakest] + [o for o in options if o is not weakest]
+            safe_options = []
+            for option in options:
+                m, steps, need_boost, dmg = option
+                stop = steps[-1] if steps else m.pos
+                risk = _retaliation_risk(w, m, stop, eid, target_dies=True)
+                if risk < m.hp:
+                    safe_options.append((*option, risk))
+            if not safe_options:
+                continue
+            safe_options.sort(key=lambda o: (-o[3], o[4], o[2], len(o[1])))
+            if e_armor and len(safe_options) >= 2:
+                weakest = min(safe_options, key=lambda o: (o[3], o[4], o[2]))
+                ordered_opts = [weakest] + [o for o in safe_options if o is not weakest]
             else:
-                ordered_opts = options
-            chosen: list[tuple[Mouse, list[Cell], bool, int]] = []
+                ordered_opts = safe_options
+            chosen: list[tuple[Mouse, list[Cell], bool, int, int]] = []
             stops_local: set[Cell] = set()
             total_dmg = 0
             armor_left = e_armor
             for opt in ordered_opts:
-                m, steps, need_boost, dmg = opt
+                m, steps, need_boost, dmg, _ = opt
                 stop = steps[-1] if steps else m.pos
                 if stop in stops_local:
                     continue
@@ -587,7 +639,7 @@ class MLStrategy:
                 if total_dmg >= e_hp:
                     break
             if total_dmg >= e_hp and chosen:
-                for m, steps, need_boost, _ in chosen:
+                for m, steps, need_boost, _, _ in chosen:
                     stop = steps[-1] if steps else m.pos
                     cmds[m.id] = make_cmd(m, eid, ep, steps, need_boost)
                     used_mice.add(m.id)
@@ -616,8 +668,11 @@ class MLStrategy:
                     continue
                 ep = cell(e["position"])
                 stop = steps[-1] if steps else m.pos
+                risk = _retaliation_risk(w, m, stop, eid, target_dies=False)
+                if risk >= m.hp or risk > 20:
+                    continue
                 e_hp = float(e.get("hp", 100))
-                score = dmg + (100.0 - e_hp) * 0.4 + _enemy_coins(e) * 10.0 - len(steps) * 0.5
+                score = dmg + (100.0 - e_hp) * 0.4 + _enemy_coins(e) * 10.0 - len(steps) * 0.5 - risk * 1.25
                 if best is None or score > best[0]:
                     best = (score, make_cmd(m, eid, ep, steps, False), stop)
             if best is not None:

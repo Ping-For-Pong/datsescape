@@ -188,6 +188,55 @@ def test_courier_mode_skips_chase_and_sprints_inward():
     assert cmds[0]["path"][-1][0] > 20
 
 
+def test_ml_retaliation_risk_accounts_for_immunity_armor_and_killed_target():
+    from bot.world import Mouse, World
+    from ml.policy import _retaliation_risk
+
+    world = World()
+    world.enemies = [{
+        "id": "e1", "position": [5, 5], "facing": "right", "dashCooldown": 0,
+        "equipment": {}, "pocket": {"cheese": 0},
+    }]
+    mouse = Mouse(
+        id="m1", pos=(4, 5), facing="right", speed=5, hp=40, coins=0, cheese=0,
+        equipment={}, raw={},
+    )
+
+    assert _retaliation_risk(world, mouse, (6, 5), "other", target_dies=False) == 50
+    assert _retaliation_risk(world, mouse, (6, 5), "e1", target_dies=True) == 0
+    mouse.equipment["armor"] = True
+    assert _retaliation_risk(world, mouse, (6, 5), "other", target_dies=False) == 0
+    mouse.equipment.clear()
+    mouse.raw["immunityTurns"] = 2
+    assert _retaliation_risk(world, mouse, (6, 5), "other", target_dies=False) == 0
+
+
+def test_ml_attack_plan_skips_a_kill_with_lethal_counterattack():
+    from bot.world import Mouse
+
+    st = MLStrategy(Genome.baseline("g000"))
+    mouse = Mouse(
+        id="m1", pos=(0, 0), facing="right", speed=5, hp=20, coins=0, cheese=0,
+        equipment={}, raw={},
+    )
+    target = {
+        "id": "target", "position": [6, 0], "facing": "left", "hp": 20,
+        "dashCooldown": 0, "immunityTurns": 0, "seenBy": ["m1"],
+    }
+    threat = {
+        "id": "threat", "position": [5, 1], "facing": "up", "hp": 100,
+        "dashCooldown": 0, "immunityTurns": 0, "seenBy": ["m1"],
+    }
+    st.world.passable = {(x, 0) for x in range(7)}
+    st.world.mice = [mouse]
+    st.world.enemies = [target, threat]
+
+    assert st._plan_attacks_ml(set()) == {}
+
+    st.world.enemies = [target]
+    assert "m1" in st._plan_attacks_ml(set())
+
+
 def test_ml_strategy_counts_traps_in_expedition_result():
     st = MLStrategy(Genome.baseline("g000"))
     cells = [[x, 5] for x in range(0, 20)]

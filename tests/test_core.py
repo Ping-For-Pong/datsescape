@@ -3,9 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from bot.combat import _find_dash
 from bot.pathfinding import astar, bfs_all, is_valid_path, path_from_tree
 from bot.strategy import Strategy
-from bot.world import World
+from bot.world import BASE_DASH_RANGE, BASE_MOUSE_SPEED, Mouse, World
 
 ARENA = json.loads((Path(__file__).parent / "fixtures" / "arena_synthetic.json").read_text(encoding="utf-8"))
 
@@ -165,6 +166,19 @@ def test_spawn_points_recorded_per_expedition(monkeypatch):
     assert st.expedition.number == 2
 
 
+def test_updated_balance_defaults_and_dash_range():
+    mouse = Mouse.parse({"id": "m", "position": [0, 0]})
+    assert mouse.speed == BASE_MOUSE_SPEED == 8
+
+    world = World(passable={(x, 0) for x in range(13)})
+    mouse.facing = "right"
+    enemy = {"id": "e", "position": [12, 0], "facing": "left", "seenBy": ["m"]}
+    result = _find_dash(world, mouse, enemy, set(), set())
+    assert result is not None
+    steps, need_boost, _damage = result
+    assert len(steps) == BASE_DASH_RANGE == 11
+    assert not need_boost
+
 def test_real_arena_parses_and_moves_are_valid():
     real = json.loads((Path(__file__).parent / "fixtures" / "arena_real.json").read_text(encoding="utf-8"))
     st = Strategy()
@@ -175,9 +189,11 @@ def test_real_arena_parses_and_moves_are_valid():
             m = mice[c["id"]]
             pos = tuple(m["position"])
             if "target" in c:
-                max_len = 8 + (2 if (m.get("equipment") or {}).get("boots") else 0) + (3 if c.get("boost") else 0) + 1
+                boots_bonus = 2 if (m.get("equipment") or {}).get("boots") else 0
+                boost_bonus = 3 if c.get("boost") else 0
+                max_len = BASE_DASH_RANGE + boots_bonus + boost_bonus + 1
             else:
-                max_len = int(m.get("speed", 5))
+                max_len = int(m.get("speed", BASE_MOUSE_SPEED))
             assert is_valid_path(pos, [tuple(p) for p in c["path"]], max_len)
 
 

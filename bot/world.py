@@ -29,6 +29,8 @@ GHOST_BALL_TTL = 60  # сколько ходов помнить шар, кото
 HATCH_TELEPORT_COOLDOWN = 6  # ловушка снова активна на ходу N + 6
 # Запас от внешнего края круга: внутри r < R - 25 все коридоры ≥2 клеток шириной (0 исключений на 5 раундах).
 INTERIOR_RIM_MARGIN = 25.0
+BASE_MOUSE_SPEED = 8
+BASE_DASH_RANGE = 11
 
 
 def cell(v: Iterable[Any]) -> Cell:
@@ -62,7 +64,7 @@ class Mouse:
             id=str(d.get("id")),
             pos=cell(d.get("position", (0, 0))),
             facing=str(d.get("facing", "up")),
-            speed=int(d.get("speed", 5)),
+            speed=int(d.get("speed", BASE_MOUSE_SPEED)),
             hp=float(d.get("hp", 100)),
             coins=int(pocket.get("coins", 0) or 0),
             cheese=int(pocket.get("cheese", 0) or 0),
