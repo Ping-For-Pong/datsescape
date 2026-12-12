@@ -923,3 +923,54 @@ def test_wolfpack_does_not_recall_when_enemy_nearby(monkeypatch):
                     "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m0"]}]
     st.decide(a2)
     assert not st.want_recall
+
+
+def test_visible_ball_exact_6_step_bounce_leaves_safe_gap_open():
+    """Регрессия скриншота 18545 (t=408..567): шар в (155, 610) летит вверх к известной стене (155, 606)
+    и за 6 шагов возвращается ровно в (155, 610) — клетки (155, 611) и (155, 612) БЕЗОПАСНЫ,
+    мышь в (154, 612) сразу проходит мимо вправо, а не стоит перед шаром 160 ходов!"""
+    w = World()
+    cells = [[155, y] for y in range(607, 617)] + [[x, 612] for x in range(152, 162)]
+    walls = [[155, 606], [155, 617]]
+    arena = {
+        "roundId": "ball_gap", "turnNo": 408, "size": [823, 823], "cells": cells, "walls": walls,
+        "traps": [{"position": [155, 610], "type": "ball", "facing": "up", "active": True}],
+        "mice": [{"id": "m1", "position": [154, 612], "speed": 7, "hp": 50, "facing": "right",
+                  "pocket": {"coins": 7}}],
+    }
+    w.update(arena)
+    d = w.ball_danger()
+    assert (155, 607) in d and (155, 610) in d
+    assert (155, 612) not in d and (154, 610) not in d
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1][0] >= 156  # прошла вправо мимо шара в этот же ход!
+
+
+def test_short_piston_ball_hard_blocks_corridor_no_pingpong():
+    """Если коридор короче 6 клеток и шар наглухо перекрывает проход каждый ход, после MAX_BALL_WAIT
+    ожиданий клетка уходит в temp_block (жёстко исключается из allowed) — мышь уходит в обход без пинг-понга."""
+    cells = [[x, 5] for x in range(0, 15)] + [[11, y] for y in range(4, 7)]
+    walls = (
+        [[x, 4] for x in range(0, 15) if x != 11]
+        + [[x, 6] for x in range(0, 15) if x != 11]
+        + [[11, 3], [11, 7]]
+    )
+    st = Strategy()
+    # 4 хода ждём у короткого поршня (y=4..6, длина 3 — бьёт (11, 5) КАЖДЫЙ ход!)
+    for t in range(10, 14):
+        arena = {
+            "roundId": "piston", "turnNo": t, "size": [800, 10], "cells": cells, "walls": walls,
+            "traps": [{"position": [11, 4], "type": "ball", "facing": "down", "active": True}],
+            "mice": [{"id": "m1", "position": [10, 5], "speed": 5, "hp": 100, "facing": "right", "pocket": {}}],
+        }
+        cmd = st.decide(arena)[0]
+    assert st.temp_block.get((11, 5), 0) > 14
+    assert cmd["path"][-1][0] < 10  # ушла влево в обход!
+    # На следующем ходу из (5, 5) мышь ПРОДОЛЖАЕТ идти влево, а не возвращается обратно к (10, 5)!
+    arena_next = {
+        "roundId": "piston", "turnNo": 14, "size": [800, 10], "cells": cells, "walls": walls,
+        "traps": [{"position": [11, 6], "type": "ball", "facing": "up", "active": True}],
+        "mice": [{"id": "m1", "position": [5, 5], "speed": 5, "hp": 100, "facing": "left", "pocket": {}}],
+    }
+    cmd_next = st.decide(arena_next)[0]
+    assert cmd_next["path"][-1][0] < 5

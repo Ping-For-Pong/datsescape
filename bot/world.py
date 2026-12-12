@@ -413,11 +413,15 @@ class World:
         return (x, y), d
 
     def _roll_hits_unknown(self, pos: Cell, d: Cell, steps: int) -> int | None:
-        """Возвращает номер шага (1..steps), на котором шар встречает неизвестную клетку или стену."""
+        """Возвращает номер шага (1..steps), на котором шар встречает НЕИЗВЕСТНУЮ клетку
+        (может оказаться стеной с отскоком). Известные стены не считаются — от них `_roll`
+        уже отражает шар точно."""
         x, y = pos
         for k in range(1, steps + 1):
             nxt = (x + d[0], y + d[1])
-            if nxt in self.walls or nxt not in self.passable:
+            if nxt in self.walls:
+                return None  # известная стена: _roll уже просчитал точный отскок
+            if nxt not in self.passable:
                 return k
             x, y = nxt
         return None
@@ -483,11 +487,15 @@ class World:
             pos = g["pos"]
             d = g["dir"]
             danger.add(pos)
-            danger.update(neighbors(pos))
-            margin = BALL_MARGIN if g.get("visible") else BALL_MARGIN + 2
+            is_vis = bool(g.get("visible"))
+            # Видимый шар: точные 6 шагов (514/516 совпадений на реплеях), без перпендикулярных соседей
+            # и без +2 ложного запаса — иначе закрываются безопасные окна прохода мимо шара!
+            margin = 0 if is_vis else BALL_MARGIN
+            if not is_vis:
+                danger.update(neighbors(pos))
             self._roll(pos, d, BALL_SPEED * horizon + margin, danger)
-            # Если на дистанции хода впереди стена или неизвестная клетка (может оказаться стеной),
-            # шар способен отскочить и вернуться назад по той же линии (баг t=18 и t=301 в 18518).
+            # Если на дистанции хода впереди НЕИЗВЕСТНАЯ клетка (может оказаться стеной),
+            # шар способен отскочить и вернуться назад по той же линии (баг t=18 в 18518).
             hit_k = self._roll_hits_unknown(pos, d, BALL_SPEED * horizon)
             if hit_k is not None:
                 back_steps = BALL_SPEED * horizon - 2 * (hit_k - 1) + 1
@@ -497,8 +505,8 @@ class World:
                 # Шар недавно ушёл за неизвестную стену: держим опасной и обратную линию от последней точки.
                 anchor = g.get("anchor", pos)
                 danger.add(anchor)
-                self._roll(anchor, d, BALL_SPEED * horizon + margin, danger)
-                self._roll(anchor, (-d[0], -d[1]), BALL_SPEED * horizon + margin, danger)
+                self._roll(anchor, d, BALL_SPEED * horizon + BALL_MARGIN, danger)
+                self._roll(anchor, (-d[0], -d[1]), BALL_SPEED * horizon + BALL_MARGIN, danger)
         # Шары без направления (на всякий случай): крест вокруг.
         for b in self.balls:
             if isinstance(b, dict) and b.get("position") is not None and str(b.get("facing", "")) not in DIRS:

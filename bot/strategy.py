@@ -36,7 +36,8 @@ FRESH_COST = 1.4  # слегка предпочитаем проверенные
 RISK_COST = 3.5  # раненая мышь сильнее держится проверенных клеток
 TRAP_COOLDOWN_COST = 25.0
 BALL_SOFT_COST = 18.0
-MAX_BALL_WAIT = 2
+MAX_BALL_WAIT = 3  # покрывает полный 3-ходовый цикл короткого шара, потом жёстко обходим
+BALL_REROUTE_TTL = 20  # на сколько ходов жёстко закрывать наглухо перекрытый шаром проход
 ENEMY_MEMORY_TTL = 8  # сколько ходов помним врага, скрывшегося за углом
 CAVITY_MIN_UNKNOWN = 20  # отсекаем мелкие замкнутые теневые карманы
 LOCAL_LOOT_RADIUS = 18
@@ -429,18 +430,21 @@ class Strategy:
             if w.items.get(m.pos) == "bags":
                 self._checked_bags.setdefault(m.id, set()).add(m.pos)
 
-        danger = w.ball_danger()
+        danger = w.ball_danger(horizon=1)
+        danger_next = w.ball_danger(horizon=2)
         active_traps = {c for c in w.traps if w.trap_active(c)}
         trap_all = set(w.traps)
         trodden = w.trodden - trap_all
         temp_blocked = {c for c, until in self.temp_block.items() if until >= w.turn}
-        soft_danger = danger | temp_blocked
+        soft_danger = danger
 
         exit_cell = w.guess_exit()
         exit_cells = w.exit_cells()
 
         def build_allowed() -> tuple[set[Cell], set[Cell]]:
-            al = w.passable - w.walls - w.blocked - active_traps
+            # temp_blocked (заблокированные короткими шарами и коллизиями проходы) жёстко исключаем
+            # из глобального графа, чтобы мышь уверенно уходила в обход и не пинг-понгила туда-сюда!
+            al = w.passable - w.walls - w.blocked - active_traps - temp_blocked
             if w.exit_zone_confirmed:
                 for ec in exit_cells:
                     if ec not in w.walls and ec not in w.blocked and ec not in active_traps:
@@ -566,7 +570,7 @@ class Strategy:
             if cmd is None:
                 cmd = self._decide_mouse(
                     m, pot, nxt, src, exit_cell, exit_cells, reachable_exits,
-                    prey, danger, active_traps, trap_all, temp_blocked,
+                    prey, danger, danger_next, active_traps, trap_all, temp_blocked,
                     allowed, trodden, usable_fr, claimed, claimed_flanks, eta[m.id],
                 )
             if cmd:
@@ -603,6 +607,7 @@ class Strategy:
         reachable_exits: set[Cell],
         prey: list[tuple[Cell, str, float, int, int]],
         danger: set[Cell],
+        danger_next: set[Cell],
         active_traps: set[Cell],
         trap_all: set[Cell],
         temp_blocked: set[Cell],
@@ -660,7 +665,9 @@ class Strategy:
 
         # 2. Срочно подбираем мешок убитого врага прямо под ногами (≤4 шагов), прежде чем гнаться дальше!
         if not tight_home and not full_home:
-            bag_near = self._pick_loot(m, local_dist, pot, claimed, max_range=5.0, bags_and_coins_only=True)
+            bag_near = self._pick_loot(
+                m, local_dist, pot, claimed, danger_next, max_range=5.0, bags_and_coins_only=True
+            )
             if bag_near is not None:
                 cmd = self._go_from_tree(m, local_tree, bag_near, claimed)
                 if cmd is not None:
@@ -674,7 +681,9 @@ class Strategy:
 
         # 4. Подбор мешков, монет, кепок/брони/сапог и сыра по пути.
         if not tight_home:
-            loot = self._pick_loot(m, local_dist, pot, claimed, max_range=16.0, bags_and_coins_only=False)
+            loot = self._pick_loot(
+                m, local_dist, pot, claimed, danger_next, max_range=16.0, bags_and_coins_only=False
+            )
             if loot is not None:
                 cmd = self._go_from_tree(m, local_tree, loot, claimed)
                 if cmd is not None:
@@ -721,6 +730,7 @@ class Strategy:
         local_dist: dict[Cell, float],
         pot: dict[Cell, float],
         claimed: set[Cell],
+        danger_next: set[Cell],
         max_range: float,
         bags_and_coins_only: bool,
     ) -> Cell | None:
@@ -732,7 +742,8 @@ class Strategy:
 
         def evaluate(c: Cell, val: float, max_detour: float) -> None:
             nonlocal best_cell, best_score
-            if val <= 0 or c in claimed:
+            # Не останавливаемся ради лута на клетке, по которой шар проедет уже на следующем ходу!
+            if val <= 0 or c in claimed or c in danger_next:
                 return
             d = local_dist.get(c)
             if d is None or d <= 0 or d > max_range:
@@ -819,7 +830,8 @@ class Strategy:
             seen.add(step)
             cur = step
 
-        # Ждём шар не дольше MAX_BALL_WAIT ходов, потом идём в обход.
+        # Ждём шар не дольше MAX_BALL_WAIT ходов, потом жёстко закрываем этот проход в temp_block
+        # на BALL_REROUTE_TTL ходов, чтобы мышь ушла в настоящий обход без пинг-понга туда-сюда!
         if blocked_by_ball and not path and m.pos not in danger and blocked_step is not None:
             prev_w = self._ball_waits.get(m.id)
             waits = (prev_w[1] + 1) if (prev_w and prev_w[0] == m.pos) else 1
@@ -827,7 +839,8 @@ class Strategy:
             if waits <= MAX_BALL_WAIT:
                 face = VEC_TO_DIR.get((blocked_step[0] - m.pos[0], blocked_step[1] - m.pos[1]), m.facing)
                 return {"id": m.id, "facing": face}
-            hard_allowed = allowed - danger - temp_blocked
+            self.temp_block[blocked_step] = w.turn + BALL_REROUTE_TTL
+            hard_allowed = allowed - danger - temp_blocked - {blocked_step}
             alt_seeds = self._make_seeds(
                 exit_cell, hard_allowed, [f for f in usable_fr if f in hard_allowed], reachable_exits & hard_allowed
             )
