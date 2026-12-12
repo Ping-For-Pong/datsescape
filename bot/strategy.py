@@ -43,7 +43,7 @@ EXIT_MARGIN = 15
 UNKNOWN_EXIT_ETA = 40.0
 INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.2"))
 RING_PATROL = os.environ.get("DATS_RING_PATROL", "1") != "0"
-RING_TARGET_DEPTH = 10.0
+RING_TARGET_DEPTH = 18.0
 BRANCH_LOYALTY_BONUS = 28.0  # не бросаем открытую ветку перед носом ради разворота назад без явного выигрыша
 BRANCH_LOYALTY_TTL = 20
 BRANCH_NEAR_RADIUS = 4
@@ -60,6 +60,7 @@ class Strategy:
         self.expedition = Expedition()
         self.mode = "ring"
         self._ring_dir: int = 1
+        self._ring_flip_turn: int = -100
         self.last_paths: dict[str, list[Cell]] = {}
         self.last_dash_paths: dict[str, list[Cell]] = {}
         self.want_recall = False
@@ -570,6 +571,15 @@ class Strategy:
             if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 14 for m in w.mice)
         )
         outnumbered = near_enemies >= fighters + 2
+        if RING_PATROL and self.mode == "ring" and outnumbered and w.turn - self._ring_flip_turn >= 12 and near_enemies >= 5:
+            self._ring_dir = -self._ring_dir
+            self._ring_flip_turn = w.turn
+            seeds = self._make_seeds(exit_cell, allowed, usable_fr, reachable_exits)
+            pot, nxt, src = multi_source_dijkstra(
+                seeds, allowed, trodden, trap_all,
+                fresh_cost=FRESH_COST, trap_cost=TRAP_COOLDOWN_COST,
+                query_cells=query, soft_danger=soft_danger, soft_cost=BALL_SOFT_COST,
+            )
         enemy_nearby = any(
             eimm <= 3 and abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
             for ep, _, _, _, eimm in prey
@@ -656,8 +666,10 @@ class Strategy:
                 RING_PATROL
                 and self.mode == "ring"
                 and not skip_cohesion
+                and not enemy_nearby
                 and pack_center is not None
-                and math.hypot(m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]) > 14.0
+                and len(w.mice) >= 2
+                and math.hypot(m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]) > 7.5
             ):
                 safe_cells = [c for c in allowed if w.is_free(c) and c not in danger and c not in active_traps]
                 if safe_cells:

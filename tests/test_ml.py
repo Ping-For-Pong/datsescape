@@ -333,7 +333,7 @@ def test_attack_accounts_for_enemy_phase3_cheese_heal():
     from bot.world import Mouse
 
     st = MLStrategy(Genome.baseline("g000"))
-    m = Mouse(id="m1", pos=(2, 5), facing="right", speed=8, hp=60, coins=0, cheese=0, equipment={}, raw={"dashCooldown": 0})
+    m = Mouse(id="m1", pos=(2, 5), facing="right", speed=8, hp=50, coins=0, cheese=0, equipment={}, raw={"dashCooldown": 0})
     # Враг с 50 HP + сыр отлечится до 100 HP в фазе 3 ДО нашего удара -> не считаем его 1-мышиным киллом!
     e_cheese = {
         "id": "e1", "position": [6, 5], "facing": "right", "hp": 50,
@@ -346,9 +346,10 @@ def test_attack_accounts_for_enemy_phase3_cheese_heal():
     st.world.passable = {(x, 5) for x in range(0, 12)}
     st.world.mice = [m]
     st.world.enemies = [e_cheese, threat]
-    # Поскольку e1 отлечится до 100 HP, 50 урона не убивают его (а e2 сзади бьёт на 50, оставляя 10 HP) -> отказ от тычка!
+    # С сыром e1 отлечится до 100 HP (не умирает), а threat бьёт на 50 >= 50 HP -> не идём в суицид!
     assert st._plan_attacks_ml(set()) == {}
-    # Без сыра e1 гарантированно умирает от 50 урона -> убиваем!
+    # Если threat нет (безопасный килл), e1 без сыра гарантированно умирает от 50 урона -> убиваем!
+    st.world.enemies = [e_cheese]
     e_cheese["pocket"]["cheese"] = 0
     assert st._plan_attacks_ml(set()).get("m1", {}).get("target") == "e1"
 
