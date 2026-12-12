@@ -75,8 +75,12 @@ def run() -> None:
             log.warning("Сеть: %s", type(e).__name__)
             time.sleep(0.3)
         except ApiError as e:
-            log.warning("%s", e)
-            time.sleep(1.0)
+            if e.status == 400 and "no active game" in str(e.body).lower():
+                log.info("Перерыв между раундами, ждём 10с...")
+                time.sleep(10.0)
+            else:
+                log.warning("%s", e)
+                time.sleep(1.0)
         except KeyboardInterrupt:
             log.info("Остановлено")
             return

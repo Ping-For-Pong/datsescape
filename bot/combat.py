@@ -12,7 +12,7 @@ import os
 from typing import Any
 
 from .pathfinding import bfs_dist, path_from_tree
-from .world import BASE_DASH_RANGE, DIRS, Cell, Mouse, World, cell
+from .world import BASE_DASH_RANGE, DIRS, VEC_TO_DIR, Cell, Mouse, World, cell
 
 COMBAT_ENABLED = os.environ.get("DATS_COMBAT", "1") != "0"
 
@@ -88,23 +88,98 @@ def _total_damage(attacker_facings: list[str], target_facing: str, has_armor: bo
     return sum(dmgs)
 
 
+def _dir_toward(src: Cell, dst: Cell) -> str | None:
+    dx, dy = dst[0] - src[0], dst[1] - src[1]
+    if dx == 0 and dy == 0:
+        return None
+    if abs(dx) >= abs(dy):
+        return "right" if dx > 0 else "left"
+    return "down" if dy > 0 else "up"
+
+
+def retaliation_risk(
+    w: World,
+    m: Mouse,
+    stop: Cell,
+    target_id: str,
+    target_dies: bool,
+    *,
+    after_attack: bool = False,
+    max_cd: int = 1,
+) -> int:
+    """Оценка ответного урона по мыши m в точке приземления stop.
+
+    Важно: атакующий рывок МГНОВЕННО снимает иммунитет спавна, поэтому при
+    after_attack=True иммунитет мыши НЕ обнуляет риск!
+    max_cd=0 — только удары в ЭТОМ ходу (фаза 5);
+    max_cd=1 — включая врагов с cd=1 (и не смотрящих сейчас с cd=0) в радиусе 10,
+               которые ударят на следующем ходу, пока у нас КД рывка 4 хода.
+    """
+    if not after_attack and m.immunity_turns > 0:
+        return 0
+    if not w.enemies:
+        return 0
+
+    damages: list[int] = []
+    sx, sy = stop
+    for e in w.enemies:
+        if target_dies and str(e.get("id")) == target_id:
+            continue
+        cd = int(e.get("dashCooldown", 0) or 0)
+        if cd > max_cd or e.get("position") is None:
+            continue
+        ef = str(e.get("facing", ""))
+        if ef not in DIRS:
+            continue
+        ep = cell(e["position"])
+        dist = abs(sx - ep[0]) + abs(sy - ep[1])
+        rng = BASE_DASH_RANGE + (2 if _eq_has(e, "boots") else 0) + (3 if _enemy_cheese(e) > 0 else 0)
+        if dist > rng + 1:
+            continue
+        if cd == 0 and _in_fov_halfplane(ep, ef, stop):
+            damages.append(strike_damage(ef, m.facing))
+        elif max_cd >= 1 and dist <= min(rng, 10):
+            # Враг с cd=1 (или cd=0 спиной) сможет повернуться и ударить на следующем ходу.
+            atk_dir = _dir_toward(ep, stop) or ef
+            damages.append(strike_damage(atk_dir, m.facing))
+
+    damages.sort(reverse=True)
+    if m.has_armor:
+        damages = damages[1:]
+    return sum(damages)
+
+
 def defense_command(w: World, m: Mouse, turned_last_turn: bool = False) -> dict | None:
-    """Минимальная экстренная защита в фазе 3: только если враг гарантированно убивает нас сейчас."""
+    """Защита в фазе 3 (ДО рывков и ударов):
+    1) Экстренный хил сыром или поворот при смертельном входящем ударе;
+    2) Разворот лицом против бэкстаба (50->20, экономит ≥30 HP за один ход!);
+    3) Защитный поворот для раненой перезаряжающейся мыши (cd>0, <=70 HP) против удара ≥30 HP.
+    """
     if not COMBAT_ENABLED:
         return None
     threats = _incoming_threats(w, m)
     if not threats:
         return None
     cur_dmg = _total_damage(threats, m.facing, m.has_armor)
-    if cur_dmg < m.hp:
+    if cur_dmg <= 0:
         return None
     # Смертельный входящий удар: сначала пробуем отлечиться сыром (+50 HP до удара).
-    if m.cheese > 0 and m.hp < 100:
+    if cur_dmg >= m.hp and m.cheese > 0 and m.hp < 100:
         return {"id": m.id, "heal": 1}
+    best_face = min(DIRS.keys(), key=lambda f: _total_damage(threats, f, m.has_armor))
+    best_dmg = _total_damage(threats, best_face, m.has_armor)
+    if best_face == m.facing or best_dmg >= cur_dmg:
+        return None
+    # Если поворот БУКВАЛЬНО спасает от мгновенной смерти прямо сейчас — поворачиваемся всегда!
+    if cur_dmg >= m.hp:
+        return {"id": m.id, "facing": best_face} if best_dmg < m.hp else None
     if turned_last_turn:
         return None
-    best_face = min(DIRS.keys(), key=lambda f: _total_damage(threats, f, m.has_armor))
-    if best_face != m.facing and _total_damage(threats, best_face, m.has_armor) < m.hp:
+    # Нелетальный, но жёсткий бэкстаб (50->20 или 80->40): разворот режет урон в 2.5 раза!
+    if cur_dmg >= 50 and (cur_dmg - best_dmg) >= 30:
+        return {"id": m.id, "facing": best_face}
+    # Перезаряжающаяся раненая мышь (не может бить сейчас) блокирует фланговый удар >=30 HP.
+    if m.dash_cooldown > 0 and m.hp <= 70 and cur_dmg >= 30 and best_dmg < cur_dmg:
         return {"id": m.id, "facing": best_face}
     return None
 
@@ -171,12 +246,17 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
     killed_eids: set[str] = set()
     expected_kills = 0
 
-    # Сортируем цели: сначала раненые (быстрые очки!), потом без брони, потом с монетами.
+    # Сортируем цели: сначала раненые без брони (быстрые 1-мышиные киллы!), потом готовые к рывку враги и с монетами.
+    def _eff_hp(e: dict[str, Any]) -> float:
+        hp = float(e.get("hp", 100))
+        return min(100.0, hp + 50.0) if (_enemy_cheese(e) > 0 and hp <= 75) else hp
+
     targets = sorted(
         w.enemies,
         key=lambda e: (
             _eq_has(e, "armor"),
-            float(e.get("hp", 100)),
+            _eff_hp(e),
+            int(e.get("dashCooldown", 0) or 0) > 0,
             -_enemy_coins(e),
         ),
     )
@@ -191,40 +271,49 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
             cmd["boost"] = True
         return cmd
 
-    # Проход 1: гарантированные убийства (соло или фокусом 2–4 мышей с разных сторон, включая пробитие брони и boost).
+    # Проход 1: гарантированные убийства с учётом хила врага сыром и РЕАЛЬНОГО риска ответки (иммунитет спадает!).
     for e in targets:
         if int(e.get("immunityTurns", 0) or 0) > 0 or e.get("position") is None:
             continue
         eid = str(e["id"])
         ep = cell(e["position"])
-        e_hp = float(e.get("hp", 100))
+        eff_hp = _eff_hp(e)
         e_armor = _eq_has(e, "armor")
+        e_coins = _enemy_coins(e)
 
-        options: list[tuple[Mouse, list[Cell], bool, int]] = []
+        options: list[tuple[Mouse, list[Cell], bool, int, int, int]] = []
         for m in mice:
             if m.id in used_mice:
                 continue
             res = _find_dash(w, m, e, danger, used_stops)
-            if res is not None:
-                options.append((m, *res))
+            if res is None:
+                continue
+            steps, need_boost, dmg = res
+            stop = steps[-1] if steps else m.pos
+            risk_now = retaliation_risk(w, m, stop, eid, target_dies=True, after_attack=True, max_cd=0)
+            if risk_now >= m.hp:
+                continue  # не идём в суицидальный размен 1-в-1 (лучше развернуться и выжить!)
+            risk_2t = retaliation_risk(w, m, stop, eid, target_dies=True, after_attack=True, max_cd=1)
+            # Не сжигаем длинный иммунитет спавна под мгновенный бэкстаб/фокус >=50 HP ради пустого килла.
+            if m.immunity_turns >= 2 and risk_now >= 50 and e_coins < 2:
+                continue
+            options.append((m, steps, need_boost, dmg, risk_now, risk_2t))
         if not options:
             continue
-        # Для убийства: сначала максимум урона, без лишнего сыра, короче путь.
-        options.sort(key=lambda o: (-o[3], o[2], len(o[1])))
+        # Сначала абсолютно безопасные киллеры (risk_now == 0), затем максимум урона и минимум 2-ходового риска.
+        options.sort(key=lambda o: (o[4] > 0, -o[3], o[4], o[5], o[2], len(o[1])))
 
-        # Подбираем минимальный набор атакующих с РАЗНЫМИ stop-клетками, дающий >= e_hp урона.
-        chosen: list[tuple[Mouse, list[Cell], bool, int]] = []
+        chosen: list[tuple[Mouse, list[Cell], bool, int, int, int]] = []
         stops_local: set[Cell] = set()
         total_dmg = 0
         armor_left = e_armor
-        # Если на враге броня — первый удар отдаём самой слабой мышью, чтобы 50-урон прошёл в HP!
         if e_armor and len(options) >= 2:
-            weakest = min(options, key=lambda o: (o[3], o[2]))
+            weakest = min(options, key=lambda o: (o[4] > 0, o[3], o[4], o[2]))
             ordered_opts = [weakest] + [o for o in options if o is not weakest]
         else:
             ordered_opts = options
         for opt in ordered_opts:
-            m, steps, need_boost, dmg = opt
+            m, steps, need_boost, dmg, _, _ = opt
             stop = steps[-1] if steps else m.pos
             if stop in stops_local:
                 continue
@@ -234,11 +323,11 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
                 armor_left = False
             else:
                 total_dmg += dmg
-            if total_dmg >= e_hp:
+            if total_dmg >= eff_hp:
                 break
 
-        if total_dmg >= e_hp and chosen:
-            for m, steps, need_boost, _ in chosen:
+        if total_dmg >= eff_hp and chosen:
+            for m, steps, need_boost, _, _, _ in chosen:
                 stop = steps[-1] if steps else m.pos
                 cmds[m.id] = make_cmd(m, eid, ep, steps, need_boost)
                 used_mice.add(m.id)
@@ -246,17 +335,19 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
             killed_eids.add(eid)
             expected_kills += 1
 
-    # Проход 2: агрессивный урон всеми оставшимися свободными мышами (ослабляем цель, чтобы стая добила на следующем ходу!).
+    # Проход 2: плюсовой фокус-огонь (сравниваем риск в stop с уже висящей угрозой на m.pos!).
+    focused_eids: set[str] = set()
     for m in mice:
         if m.id in used_mice or m.dash_cooldown > 0:
             continue
-        # Раненая мышь (<=45 HP без брони) не лезет в нелетальный размен — не дарим врагу бесплатный килл!
+        if m.immunity_turns > 0:
+            continue  # не тратим иммунитет спавна на нелетальный тычок!
         if m.hp <= 45 and not m.has_armor:
             continue
-        # Не лезем в нелетальную разменную драку с почти полным карманом, если мало HP.
         if m.coins >= 4 and m.hp <= 50:
             continue
-        best: tuple[float, dict[str, Any], Cell] | None = None
+        base_risk_now = retaliation_risk(w, m, m.pos, "", target_dies=False, after_attack=False, max_cd=0)
+        best: tuple[float, dict[str, Any], Cell, str] | None = None
         for e in targets:
             eid = str(e["id"])
             if eid in killed_eids or int(e.get("immunityTurns", 0) or 0) > 0 or e.get("position") is None:
@@ -268,20 +359,41 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
             steps, need_boost, dmg = res
             if need_boost:
                 continue  # сыр на нелетальный удар не тратим
-            e_hp = float(e.get("hp", 100))
+            eff_hp = _eff_hp(e)
             e_armor = _eq_has(e, "armor")
-            # Лоб в лоб (20 HP) бьём, если мышь здорова (>35 HP или броня) или враг ранен/с монетами/под бронёй.
-            if dmg < 30 and m.hp <= 35 and not m.has_armor and e_hp > 40:
-                continue
+            if dmg < 30 and eff_hp > 50 and not e_armor and eid not in focused_eids:
+                continue  # 20-HP тычок допустим только по раненому, броне или цели фокуса стаи
             stop = steps[-1] if steps else m.pos
+            risk_now = retaliation_risk(w, m, stop, eid, target_dies=False, after_attack=True, max_cd=0)
+            if risk_now >= m.hp:
+                continue
+            extra_risk = max(0, risk_now - base_risk_now)
+            risk_2t = retaliation_risk(w, m, stop, eid, target_dies=False, after_attack=True, max_cd=1)
+            if dmg >= 50:
+                ok = (extra_risk <= 20 and risk_now <= 30) or (base_risk_now >= risk_now and m.hp - risk_now >= 40)
+            elif dmg >= 30:
+                ok = (
+                    extra_risk == 0
+                    and (risk_now == 0 or (base_risk_now >= risk_now and m.hp - risk_now >= 50))
+                    and risk_2t <= (50 if (m.hp >= 80 or m.has_armor) else 25)
+                )
+            else:
+                ok = extra_risk == 0 and risk_now <= 20 and m.hp >= 75 and risk_2t <= 30
+            if not ok:
+                continue
             eff_dmg = 15 if e_armor else dmg
-            score = eff_dmg + (100.0 - e_hp) * 0.4 + _enemy_coins(e) * 10.0 - len(steps) * 0.5
+            focus_bonus = 50.0 if eid in focused_eids else 0.0
+            score = (
+                eff_dmg + focus_bonus + (100.0 - eff_hp) * 0.4 + _enemy_coins(e) * 10.0
+                - len(steps) * 0.5 - risk_now * 1.0 - risk_2t * 0.4
+            )
             if best is None or score > best[0]:
-                best = (score, make_cmd(m, eid, ep, steps, False), stop)
+                best = (score, make_cmd(m, eid, ep, steps, False), stop, eid)
         if best is not None:
             cmds[m.id] = best[1]
             used_mice.add(m.id)
             used_stops.add(best[2])
+            focused_eids.add(best[3])
 
     return cmds, expected_kills
 
@@ -295,6 +407,7 @@ def plan_chase(
     temp_blocked: set[Cell],
     used_ends: set[Cell],
     claimed_flanks: set[tuple[Cell, int]],
+    step_occ: set[tuple[int, Cell]] | None = None,
 ) -> dict | None:
     """Охота и окружение цели: стая сближается с ближайшим врагом и занимает РАЗНЫЕ фланги,
     чтобы на следующем ходу ударить фокусом с разных сторон (последний шаг поворачивает голову!).
@@ -362,8 +475,45 @@ def plan_chase(
     min_r = 2 if e_imm >= 2 else 1
     max_r = 4
 
-    target: Cell | None = None
-    best_rank: tuple[int, int, int] | None = None
+    # Собираем активных врагов рядом, чтобы НЕ подставлять спину на конечной клетке преследования!
+    ready_enemies: list[tuple[Cell, str]] = []
+    if m.immunity_turns == 0:
+        for e in w.enemies:
+            if e.get("position") is None or int(e.get("dashCooldown", 0) or 0) > 1:
+                continue
+            ready_enemies.append((cell(e["position"]), str(e.get("facing", "up"))))
+
+    def _trim_path(raw: list[Cell]) -> list[Cell]:
+        p = list(raw[: m.speed])
+        if step_occ:
+            for idx, c in enumerate(p):
+                if (idx, c) in step_occ:
+                    p = p[:idx]
+                    break
+        if p and p[-1] == ep:
+            p.pop()
+        while p and p[-1] in used_ends:
+            p.pop()
+        return p
+
+    def _endpoint_facing(p: list[Cell]) -> str:
+        if not p:
+            return m.facing
+        prev = p[-2] if len(p) >= 2 else m.pos
+        return VEC_TO_DIR.get((p[-1][0] - prev[0], p[-1][1] - prev[1]), m.facing)
+
+    def _back_exposed(end: Cell, end_face: str) -> int:
+        if not ready_enemies:
+            return 0
+        for re_pos, _ in ready_enemies:
+            if abs(end[0] - re_pos[0]) + abs(end[1] - re_pos[1]) <= 12:
+                atk_dir = _dir_toward(re_pos, end)
+                if atk_dir is not None and strike_damage(atk_dir, end_face) >= 50:
+                    return 1
+        return 0
+
+    best_path: list[Cell] | None = None
+    best_rank: tuple[int, int, int, int, int] | None = None
     best_key: tuple[Cell, int] | None = None
     for f_idx, (dx, dy) in enumerate(flank_dirs):
         angle_taken = 1 if (ep, f_idx) in claimed_flanks else 0
@@ -371,28 +521,32 @@ def plan_chase(
             cand = (ep[0] + dx * r, ep[1] + dy * r)
             if cand not in dist or cand == m.pos or cand in used_ends:
                 continue
-            rank = (angle_taken, f_idx if dist[cand] <= m.speed + 4 else 0, dist[cand])
+            cand_path = _trim_path(path_from_tree(tree, cand))
+            if not cand_path:
+                continue
+            end = cand_path[-1]
+            eface = _endpoint_facing(cand_path)
+            # Не поворачиваемся спиной к цели (иначе в след. ходу цель вне seenBy и враг бьёт на 50 HP!).
+            sees_prey = 0 if _in_fov_halfplane(end, eface, ep) else 1
+            back_risk = _back_exposed(end, eface)
+            rank = (back_risk, sees_prey, angle_taken, f_idx if dist[cand] <= m.speed + 4 else 0, dist[cand])
             if best_rank is None or rank < best_rank:
                 best_rank = rank
-                target = cand
+                best_path = cand_path
                 best_key = (ep, f_idx)
 
-    # Если фланги недоступны (узкий коридор) — идём прямо к ближайшей к врагу свободной клетке.
-    if target is None:
+    # Если фланги недоступны (узкий коридор) — идём к ближайшей к врагу свободной клетке.
+    if best_path is None:
         if ep in dist and ep != m.pos:
-            target = ep
+            fallback_target = ep
         else:
             cands = [c for c in dist if c != m.pos and c not in used_ends]
             if not cands:
                 return None
-            target = min(cands, key=lambda c: abs(c[0] - ep[0]) + abs(c[1] - ep[1]))
-
-    path = path_from_tree(tree, target)[: m.speed]
-    # Не заканчиваем ход на самой клетке врага, если он рядом — останавливаемся за 1 клетку, смотря на него!
-    if path and path[-1] == ep:
-        path.pop()
-    while path and path[-1] in used_ends:
-        path.pop()
+            fallback_target = min(cands, key=lambda c: abs(c[0] - ep[0]) + abs(c[1] - ep[1]))
+        path = _trim_path(path_from_tree(tree, fallback_target))
+    else:
+        path = best_path
 
     if not path:
         # Уже стоим на идеальной позиции рядом с врагом — поворачиваем голову прямо на него для рывка!

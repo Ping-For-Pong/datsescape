@@ -18,11 +18,12 @@ from bot.combat import (
     _in_fov_halfplane,
     defense_command,
     plan_chase,
+    retaliation_risk,
     strike_damage,
 )
 from bot.expedition import Expedition
 from bot.pathfinding import bfs_dist, dijkstra_dist, multi_source_dijkstra, path_from_tree
-from bot.world import BASE_DASH_RANGE, DIRS, VEC_TO_DIR, Cell, Mouse, World, cell, neighbors
+from bot.world import DIRS, VEC_TO_DIR, Cell, Mouse, World, cell, neighbors
 
 from .genome import Genome, TinyMLP
 
@@ -48,37 +49,19 @@ def manhattan(a: Cell, b: Cell) -> int:
 
 
 def _retaliation_risk(
-    world: World, mouse: Mouse, stop: Cell, target_id: str, target_dies: bool
+    world: World,
+    mouse: Mouse,
+    stop: Cell,
+    target_id: str,
+    target_dies: bool,
+    *,
+    after_attack: bool = False,
+    max_cd: int = 1,
 ) -> int:
     """Estimate enemy strike damage to a mouse after its dash ends at ``stop``."""
-    if mouse.immunity_turns > 0:
-        return 0
-
-    damages: list[int] = []
-    for enemy in world.enemies:
-        if target_dies and str(enemy.get("id")) == target_id:
-            continue
-        cooldown = int(enemy.get("dashCooldown", 0) or 0)
-        if cooldown > 1 or enemy.get("position") is None:
-            continue
-        facing = str(enemy.get("facing", ""))
-        if facing not in DIRS:
-            continue
-        enemy_pos = cell(enemy["position"])
-        distance = manhattan(stop, enemy_pos)
-        attack_range = BASE_DASH_RANGE + (2 if _eq_has(enemy, "boots") else 0) + (3 if _enemy_cheese(enemy) > 0 else 0)
-        if distance > attack_range + 1:
-            continue
-        if cooldown == 0 and not _in_fov_halfplane(enemy_pos, facing, stop):
-            continue
-        if cooldown == 1 and distance > 5:
-            continue
-        damages.append(strike_damage(facing, mouse.facing))
-
-    damages.sort(reverse=True)
-    if mouse.has_armor:
-        damages = damages[1:]
-    return sum(damages)
+    return retaliation_risk(
+        world, mouse, stop, target_id, target_dies, after_attack=after_attack, max_cd=max_cd
+    )
 
 
 @dataclass
@@ -178,6 +161,7 @@ class MLStrategy:
         self.temp_block: dict[Cell, int] = {}
         self._frontier: set[Cell] = set()
         self._ends: set[Cell] = set()
+        self._step_occ: set[tuple[int, Cell]] = set()
         self._prev_mice: dict[str, Mouse] = {}
         self._prev_enemies: dict[str, dict[str, Any]] = {}
         self._prev_bags: set[Cell] = set()
@@ -528,7 +512,7 @@ class MLStrategy:
                         w.add_passable(tp_path[:steps])
                         w.mark_trap(tp_path[min(steps, len(tp_path)) - 1], w.turn - 1)
                 continue
-            if path and int(mv.get("requested", -1)) == len(path):
+            if path and 0 <= steps <= len(path) and (int(mv.get("requested", -1)) == len(path) or steps >= 1):
                 walked = path[:steps]
                 if walked:
                     w.add_passable(walked)
@@ -573,9 +557,18 @@ class MLStrategy:
         used_mice: set[str] = set()
         killed_eids: set[str] = set()
 
+        def _eff_hp(e: dict[str, Any]) -> float:
+            hp = float(e.get("hp", 100))
+            return min(100.0, hp + 50.0) if (_enemy_cheese(e) > 0 and hp <= 75) else hp
+
         targets = sorted(
             w.enemies,
-            key=lambda e: (_eq_has(e, "armor"), float(e.get("hp", 100)), -_enemy_coins(e)),
+            key=lambda e: (
+                _eq_has(e, "armor"),
+                _eff_hp(e),
+                int(e.get("dashCooldown", 0) or 0) > 0,
+                -_enemy_coins(e),
+            ),
         )
 
         def make_cmd(m: Mouse, eid: str, ep: Cell, steps: list[Cell], need_boost: bool) -> dict[str, Any]:
@@ -584,16 +577,16 @@ class MLStrategy:
                 cmd["boost"] = True
             return cmd
 
-        # Проход 1: гарантированные убийства (соло и фокусом).
+        # Проход 1: гарантированные убийства с учётом хила врага сыром и РЕАЛЬНОГО риска ответки (иммунитет спадает!).
         for e in targets:
             if int(e.get("immunityTurns", 0) or 0) > 0 or e.get("position") is None:
                 continue
             eid = str(e["id"])
             ep = cell(e["position"])
-            e_hp = float(e.get("hp", 100))
+            eff_hp = _eff_hp(e)
             e_armor = _eq_has(e, "armor")
             e_coins = _enemy_coins(e)
-            options: list[tuple[Mouse, list[Cell], bool, int]] = []
+            safe_options: list[tuple[Mouse, list[Cell], bool, int, int, int]] = []
             for m in w.mice:
                 if m.id in used_mice:
                     continue
@@ -603,30 +596,29 @@ class MLStrategy:
                 steps, need_boost, dmg = res
                 if need_boost and not boost_any_kill and e_coins < 2:
                     continue
-                options.append((m, steps, need_boost, dmg))
-            if not options:
-                continue
-            safe_options = []
-            for option in options:
-                m, steps, need_boost, dmg = option
                 stop = steps[-1] if steps else m.pos
-                risk = _retaliation_risk(w, m, stop, eid, target_dies=True)
-                if risk < m.hp:
-                    safe_options.append((*option, risk))
+                risk_now = _retaliation_risk(w, m, stop, eid, target_dies=True, after_attack=True, max_cd=0)
+                if risk_now >= m.hp:
+                    continue  # не идём в суицидальный размен 1-в-1 (лучше развернуться и выжить!)
+                risk_2t = _retaliation_risk(w, m, stop, eid, target_dies=True, after_attack=True, max_cd=1)
+                # Не срываем длинный иммунитет спавна под мгновенный бэкстаб/фокус >=50 HP ради пустого килла.
+                if m.immunity_turns >= 2 and risk_now >= 50 and e_coins < 2:
+                    continue
+                safe_options.append((m, steps, need_boost, dmg, risk_now, risk_2t))
             if not safe_options:
                 continue
-            safe_options.sort(key=lambda o: (-o[3], o[4], o[2], len(o[1])))
+            safe_options.sort(key=lambda o: (o[4] > 0, -o[3], o[4], o[5], o[2], len(o[1])))
             if e_armor and len(safe_options) >= 2:
-                weakest = min(safe_options, key=lambda o: (o[3], o[4], o[2]))
+                weakest = min(safe_options, key=lambda o: (o[4] > 0, o[3], o[4], o[2]))
                 ordered_opts = [weakest] + [o for o in safe_options if o is not weakest]
             else:
                 ordered_opts = safe_options
-            chosen: list[tuple[Mouse, list[Cell], bool, int, int]] = []
+            chosen: list[tuple[Mouse, list[Cell], bool, int, int, int]] = []
             stops_local: set[Cell] = set()
             total_dmg = 0
             armor_left = e_armor
             for opt in ordered_opts:
-                m, steps, need_boost, dmg, _ = opt
+                m, steps, need_boost, dmg, _, _ = opt
                 stop = steps[-1] if steps else m.pos
                 if stop in stops_local:
                     continue
@@ -636,26 +628,30 @@ class MLStrategy:
                     armor_left = False
                 else:
                     total_dmg += dmg
-                if total_dmg >= e_hp:
+                if total_dmg >= eff_hp:
                     break
-            if total_dmg >= e_hp and chosen:
-                for m, steps, need_boost, _, _ in chosen:
+            if total_dmg >= eff_hp and chosen:
+                for m, steps, need_boost, _, _, _ in chosen:
                     stop = steps[-1] if steps else m.pos
                     cmds[m.id] = make_cmd(m, eid, ep, steps, need_boost)
                     used_mice.add(m.id)
                     used_stops.add(stop)
                 killed_eids.add(eid)
 
-        # Проход 2: ослабляющие удары (порог урона и HP заданы генами; курьеры с монетами не отвлекаются).
+        # Проход 2: плюсовой фокус-огонь (сравниваем риск в stop с уже висящей угрозой на m.pos!).
         courier_coins = int(round(g.get("courier_coins", 3.0)))
+        focused_eids: set[str] = set()
         for m in w.mice:
             if m.id in used_mice or m.dash_cooldown > 0:
                 continue
+            if m.immunity_turns > 0:
+                continue  # не тратим иммунитет спавна на нелетальный харасс!
             if m.hp <= low_combat_hp and not m.has_armor:
                 continue
             if m.coins >= courier_coins or m.coins >= m.coin_capacity:
                 continue
-            best: tuple[float, dict[str, Any], Cell] | None = None
+            base_risk_now = _retaliation_risk(w, m, m.pos, "", target_dies=False, after_attack=False, max_cd=0)
+            best: tuple[float, dict[str, Any], Cell, str] | None = None
             for e in targets:
                 eid = str(e["id"])
                 if eid in killed_eids or int(e.get("immunityTurns", 0) or 0) > 0 or e.get("position") is None:
@@ -664,21 +660,42 @@ class MLStrategy:
                 if res is None:
                     continue
                 steps, need_boost, dmg = res
-                if need_boost or dmg < harass_min_dmg:
+                eff_hp = _eff_hp(e)
+                e_armor = _eq_has(e, "armor")
+                min_d = max(harass_min_dmg, 30.0) if (eff_hp > 50 and not e_armor and eid not in focused_eids) else harass_min_dmg
+                if need_boost or dmg < min_d:
                     continue
                 ep = cell(e["position"])
                 stop = steps[-1] if steps else m.pos
-                risk = _retaliation_risk(w, m, stop, eid, target_dies=False)
-                if risk >= m.hp or risk > 20:
+                risk_now = _retaliation_risk(w, m, stop, eid, target_dies=False, after_attack=True, max_cd=0)
+                if risk_now >= m.hp:
                     continue
-                e_hp = float(e.get("hp", 100))
-                score = dmg + (100.0 - e_hp) * 0.4 + _enemy_coins(e) * 10.0 - len(steps) * 0.5 - risk * 1.25
+                extra_risk = max(0, risk_now - base_risk_now)
+                risk_2t = _retaliation_risk(w, m, stop, eid, target_dies=False, after_attack=True, max_cd=1)
+                if dmg >= 50:
+                    ok = (extra_risk <= 20 and risk_now <= 30) or (base_risk_now >= risk_now and m.hp - risk_now >= 40)
+                elif dmg >= 30:
+                    ok = (
+                        extra_risk == 0
+                        and (risk_now == 0 or (base_risk_now >= risk_now and m.hp - risk_now >= 50))
+                        and risk_2t <= (50 if (m.hp >= 80 or m.has_armor) else 25)
+                    )
+                else:
+                    ok = extra_risk == 0 and risk_now <= 20 and m.hp >= 75 and risk_2t <= 30
+                if not ok:
+                    continue
+                focus_bonus = 50.0 if eid in focused_eids else 0.0
+                score = (
+                    dmg + focus_bonus + (100.0 - eff_hp) * 0.4 + _enemy_coins(e) * 10.0
+                    - len(steps) * 0.5 - risk_now * 1.0 - risk_2t * 0.4
+                )
                 if best is None or score > best[0]:
-                    best = (score, make_cmd(m, eid, ep, steps, False), stop)
+                    best = (score, make_cmd(m, eid, ep, steps, False), stop, eid)
             if best is not None:
                 cmds[m.id] = best[1]
                 used_mice.add(m.id)
                 used_stops.add(best[2])
+                focused_eids.add(best[3])
         return cmds
 
     def _update_enemy_memory(self) -> list[tuple[Cell, str, float, int, int]]:
@@ -1006,11 +1023,15 @@ class MLStrategy:
             scout_id, wounded_field, follower_field = pick_scout_and_fields()
 
         prey = self._update_enemy_memory()
-        fighters = sum(1 for m in w.mice if m.hp > low_combat_hp or m.has_armor or m.immunity_turns > 0)
+        fighters = sum(
+            (1.0 if (m.dash_cooldown <= 1 or m.immunity_turns > 0) else 0.35)
+            for m in w.mice
+            if m.hp > low_combat_hp or m.has_armor or m.immunity_turns > 0
+        )
         near_enemies = sum(
             1
             for ep, _, _, _, eimm in prey
-            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
+            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 14 for m in w.mice)
         )
         outnumbered = near_enemies >= fighters + int(round(g["outnumbered_margin"]))
         enemy_nearby = any(
@@ -1041,6 +1062,7 @@ class MLStrategy:
 
         attack_cmds = self._plan_attacks_ml(danger)
         self._ends = set()
+        self._step_occ = set()
         claimed: set[Cell] = set()
         claimed_flanks: set[tuple[Cell, int]] = set()
         commands: list[dict] = []
@@ -1065,22 +1087,45 @@ class MLStrategy:
                     next_turned.add(m.id)
 
         pack_center: Cell | None = None
+        ready_center: Cell | None = None
         if w.mice:
             pack_center = (
                 round(sum(m.pos[0] for m in w.mice) / len(w.mice)),
                 round(sum(m.pos[1] for m in w.mice) / len(w.mice)),
             )
+            ready_allies = [m for m in w.mice if m.dash_cooldown <= 1 and (m.hp > low_combat_hp or m.has_armor)]
+            if ready_allies:
+                ready_center = (
+                    round(sum(m.pos[0] for m in ready_allies) / len(ready_allies)),
+                    round(sum(m.pos[1] for m in ready_allies) / len(ready_allies)),
+                )
         squad_norm = max(5.0, float(self.expedition.initial or 7))
         ally_ratio = (fighters - near_enemies) / squad_norm
+
+        ready_enemy_positions = [
+            cell(e["position"])
+            for e in w.enemies
+            if e.get("position") is not None and int(e.get("dashCooldown", 0) or 0) <= 1
+        ]
 
         ordered = sorted(w.mice, key=lambda m: pot.get(m.pos, 9999.0))
         for m in ordered:
             if m.id in pre_cmds:
                 commands.append(pre_cmds[m.id])
                 continue
-            if RING_PATROL and pack_center is not None and math.hypot(
-                m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]
-            ) > 14.0:
+            under_threat = (
+                m.immunity_turns == 0
+                and any(manhattan(m.pos, ep) <= 13 for ep in ready_enemy_positions)
+            )
+            skip_cohesion = under_threat and (
+                (m.hp <= low_combat_hp and not m.has_armor) or m.dash_cooldown >= 2
+            )
+            if (
+                RING_PATROL
+                and not skip_cohesion
+                and pack_center is not None
+                and math.hypot(m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]) > 14.0
+            ):
                 cohesion_tree, _ = bfs_dist(
                     m.pos,
                     lambda c: c in allowed and c not in danger and c not in active_traps and c not in temp_blocked,
@@ -1097,6 +1142,8 @@ class MLStrategy:
                 )
                 cmd = self._go_from_tree(m, cohesion_tree, target, claimed) if target is not None else None
                 if cmd is not None:
+                    for step_idx, pt in enumerate(cmd["path"]):
+                        self._step_occ.add((step_idx, tuple(pt)))
                     self._ends.add(tuple(cmd["path"][-1]))
                     commands.append(cmd)
                     continue
@@ -1113,12 +1160,14 @@ class MLStrategy:
                 m_fresh = fresh_cost
             cmd = self._decide_mouse(
                 m, m_pot, m_nxt, m_src, exit_cell, exit_cells, reachable_exits,
-                prey, outnumbered, ally_ratio, pack_center, danger, danger_next,
+                prey, outnumbered, ally_ratio, ready_center or pack_center, danger, danger_next,
                 active_traps, trap_all, temp_blocked, allowed, trodden, usable_fr,
                 claimed, claimed_flanks, eta[m.id], m_fresh, is_courier,
             )
             if cmd:
                 if cmd.get("path"):
+                    for step_idx, pt in enumerate(cmd["path"]):
+                        self._step_occ.add((step_idx, tuple(pt)))
                     self._ends.add(tuple(cmd["path"][-1]))
                     self._ball_waits.pop(m.id, None)
                 else:
@@ -1243,43 +1292,72 @@ class MLStrategy:
                     sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.0)
                     candidates.append((sc, cmd, best_ch[1]))
 
-        # Кандидат B: Отступление при критическом HP рядом с врагом (под иммунитетом не отступаем!)
-        if m.hp <= low_combat_hp and not m.has_armor and m.immunity_turns == 0 and w.enemies:
-            near_threats = [
-                cell(e["position"])
+        # Кандидат B: Кайтинг / отход при критическом HP ИЛИ на перезарядке рывка (cd >= 2)!
+        if m.immunity_turns == 0 and w.enemies:
+            near_threat_info = [
+                (cell(e["position"]), str(e.get("facing", "")))
                 for e in w.enemies
                 if e.get("position") is not None
-                and manhattan(m.pos, cell(e["position"])) <= 9
+                and manhattan(m.pos, cell(e["position"])) <= 13
                 and int(e.get("dashCooldown", 0) or 0) <= 1
             ]
-            if near_threats:
+            wounded_retreat = m.hp <= low_combat_hp and not m.has_armor
+            reloading_kite = m.dash_cooldown >= 2 and (
+                (m.hp <= 75 and not m.has_armor)
+                or len(near_threat_info) >= 2
+                or any(
+                    manhattan(m.pos, ep) <= 11 and _in_fov_halfplane(ep, ef, m.pos)
+                    for ep, ef in near_threat_info
+                )
+            )
+            if near_threat_info and (wounded_retreat or reloading_kite):
+                near_threats = [ep for ep, _ in near_threat_info]
                 rcands = [
                     c for c in local_tree if c in w.passable and c != m.pos and c not in self._ends and c not in danger_next
                 ]
                 if rcands:
-                    best_r = max(
-                        rcands,
-                        key=lambda c: min(manhattan(c, ep) for ep in near_threats) + (2.5 if w.is_trodden(c) else 0.0),
-                    )
+                    def _kite_score(c: Cell) -> float:
+                        md = min(manhattan(c, ep) for ep in near_threats)
+                        ally_pull = (
+                            -0.18 * manhattan(c, pack_center)
+                            if (pack_center is not None and md >= 7)
+                            else 0.0
+                        )
+                        out_bonus = 4.0 if md >= 12 else 0.0
+                        return md + out_bonus + (2.5 if w.is_trodden(c) else 0.0) + ally_pull
+
+                    best_r = max(rcands, key=_kite_score)
                     if min(manhattan(best_r, ep) for ep in near_threats) > min(manhattan(m.pos, ep) for ep in near_threats):
                         cmd = self._preview_path(m, path_from_tree(local_tree, best_r)[: m.speed])
                         if cmd is not None:
-                            sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, 1.5, -0.5)
+                            if wounded_retreat:
+                                # Критически раненая мышь под угрозой отступает БЕЗУСЛОВНО (TinyMLP не должен
+                                # тащить 20-HP мышь обратно в врага!).
+                                claimed.add(tuple(cmd["path"][-1]))
+                                return cmd
+                            sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, 1.55, -0.5)
                             candidates.append((sc, cmd, None))
 
-        # Кандидат C: Охота и окружение врага (Wolfpack chase; курьер с монетами не отвлекается!)
-        can_hunt = (m.hp > low_combat_hp or m.has_armor) and not is_courier
+        # Кандидат C: Охота и окружение врага (ТОЛЬКО готовые к рывку cd <= 1 или неуязвимые скауты!).
+        can_hunt = (
+            (m.hp > low_combat_hp or m.has_armor or m.immunity_turns >= 2)
+            and (m.dash_cooldown <= 1 or m.immunity_turns >= 2)
+            and not is_courier
+        )
         hunt_prey = [p for p in prey if p[2] <= 50] if outnumbered else prey
         chase_rad = g["chase_radius"]
         hunt_prey = [p for p in hunt_prey if manhattan(m.pos, p[0]) <= chase_rad]
         if can_hunt and hunt_prey and not tight_home and not full_home:
-            chase_cmd = plan_chase(w, m, hunt_prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks)
+            chase_cmd = plan_chase(
+                w, m, hunt_prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks,
+                step_occ=self._step_occ,
+            )
             if chase_cmd is not None:
                 base_u = g["chase_weight"] * (1.2 - min_enemy_dist / max(10.0, chase_rad) * 0.5)
                 sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.7)
                 candidates.append((sc, chase_cmd, None))
 
-        # Кандидат D: Подбор лута (монеты, мешки, вещи, сыр; курьер берёт только попутный!)
+        # Кандидат D: Подбор боевого лута (броня, сапоги, сыр, мешки, монеты; курьер берёт только попутный!)
         if not tight_home:
             loot_res = self._pick_loot(
                 m, local_dist, pot, claimed, danger_next, max_detour=(3.5 if is_courier else None)
@@ -1288,7 +1366,7 @@ class MLStrategy:
                 loot_c, loot_val = loot_res
                 cmd = self._preview_path(m, path_from_tree(local_tree, loot_c)[: m.speed])
                 if cmd is not None:
-                    base_u = min(1.8, loot_val / 10.0)
+                    base_u = min(1.85, loot_val / (5.0 if RING_PATROL else 10.0))
                     sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.1)
                     candidates.append((sc, cmd, loot_c))
 
@@ -1358,9 +1436,22 @@ class MLStrategy:
         needs_gear = not (m.has_boots and m.has_belt and m.has_cap and m.has_armor)
         best: tuple[Cell, float] | None = None
 
+        avoid_enemy_loot = m.immunity_turns == 0 and (m.dash_cooldown >= 2 or (m.hp <= 60 and not m.has_armor))
+        hot_enemies = (
+            [
+                cell(e["position"])
+                for e in w.enemies
+                if e.get("position") is not None and int(e.get("dashCooldown", 0) or 0) == 0
+            ]
+            if avoid_enemy_loot
+            else []
+        )
+
         def evaluate(c: Cell, val: float, item_max_detour: float | None = None) -> None:
             nonlocal best
             if val <= 0 or c in claimed or c in danger_next:
+                return
+            if hot_enemies and any(manhattan(c, ep) <= 9 for ep in hot_enemies):
                 return
             d = local_dist.get(c)
             if d is None or d <= 0 or d > max_range:
@@ -1383,7 +1474,8 @@ class MLStrategy:
         for c, kind in w.items.items():
             if kind == "bags":
                 if c not in checked and (m.coins < m.coin_capacity or needs_gear or m.cheese < m.cheese_capacity):
-                    evaluate(c, bv * (1.25 if RING_PATROL else 1.0))
+                    bag_v = max(bv, 22.0) if RING_PATROL else bv
+                    evaluate(c, bag_v, 6.0 if RING_PATROL else None)
             else:
                 have = (
                     (kind == "boots" and m.has_boots)
@@ -1392,15 +1484,25 @@ class MLStrategy:
                     or (kind == "caps" and m.has_cap)
                 )
                 if not have:
-                    item_value = bv * (1.15 if kind == "caps" else 0.85)
-                    evaluate(c, item_value * (1.25 if RING_PATROL else 1.0))
+                    if RING_PATROL:
+                        # В кольцевом PvP сапоги (+2 к рывку = 13!) и броня (+50 HP!) критически повышают K/D!
+                        gear_val = {
+                            "boots": max(bv, 32.0),
+                            "armors": max(bv, 28.0),
+                            "caps": max(bv, 16.0),
+                            "belts": bv * 0.7,
+                        }.get(kind, bv)
+                        evaluate(c, gear_val, 8.0)
+                    else:
+                        item_value = bv * (1.15 if kind == "caps" else 0.85)
+                        evaluate(c, item_value)
 
         if m.cheese < m.cheese_capacity:
             ch_val = g["cheese_value"] * (1.0 if m.cheese == 0 else 0.5)
             if RING_PATROL:
-                ch_val *= 1.25
+                ch_val = max(ch_val, 26.0 if (m.cheese == 0 or m.hp <= 75) else 14.0)
             for c in w.cheese:
-                evaluate(c, ch_val)
+                evaluate(c, ch_val, 8.0 if RING_PATROL else None)
 
         return best
 
@@ -1584,6 +1686,10 @@ class MLStrategy:
 
     def _preview_path(self, m: Mouse, path: list[Cell]) -> dict | None:
         p = list(path)
+        for idx, c in enumerate(p):
+            if (idx, c) in self._step_occ:
+                p = p[:idx]
+                break
         while p and p[-1] in self._ends:
             p.pop()
         return {"id": m.id, "path": [list(c) for c in p]} if p else None

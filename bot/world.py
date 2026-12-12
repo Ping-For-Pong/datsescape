@@ -438,7 +438,18 @@ class World:
             if isinstance(b, dict) and b.get("position") is not None and b.get("type", "ball") == "ball":
                 d = DIRS.get(str(b.get("facing", "")))
                 if d is not None:
-                    seen.append((cell(b["position"]), d))
+                    bpos = cell(b["position"])
+                    seen.append((bpos, d))
+                    # По уточнению организаторов: на всём пути шара нет других ловушек -> 100% trodden!
+                    self.trodden.add(bpos)
+                    for step_dir in (d, (-d[0], -d[1])):
+                        cx, cy = bpos
+                        for _ in range(40):
+                            cx += step_dir[0]
+                            cy += step_dir[1]
+                            if (cx, cy) not in self.passable or (cx, cy) in self.walls:
+                                break
+                            self.trodden.add((cx, cy))
         ghosts = []
         for g in self.ghost_balls:
             dt = self.turn - g["turn"]

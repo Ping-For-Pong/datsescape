@@ -286,3 +286,109 @@ def test_plan_chase_ignores_long_immunity_and_splits_7_mice_across_targets():
     cmd_split = plan_chase(w, m, prey, set(), set(), set(), set(), claimed)
     assert cmd_split is not None
     assert cmd_split["path"][-1][0] < 20  # пошла влево к e2, а не толпится 4-й у e1!
+
+
+def test_defense_blocks_nonlethal_50hp_backstab_and_always_saves_lethal():
+    from bot.combat import defense_command
+    from bot.world import Mouse, World
+
+    w = World()
+    w.passable = {(x, 5) for x in range(0, 15)}
+    w.enemies = [{
+        "id": "e1", "position": [3, 5], "facing": "right", "hp": 100,
+        "dashCooldown": 0, "immunityTurns": 0, "pocket": {}, "equipment": {},
+    }]
+    # Здоровая мышь (100 HP) поворачивается против бэкстаба 50 -> 20 HP!
+    m100 = Mouse(id="m1", pos=(10, 5), facing="right", speed=8, hp=100, coins=0, cheese=0, equipment={}, raw={"dashCooldown": 2})
+    assert defense_command(w, m100, turned_last_turn=False) == {"id": "m1", "facing": "left"}
+
+    # Раненая 50 HP: поворот буквально спасает жизнь (50 -> 20 < 50) -> поворачивается даже при turned_last_turn=True!
+    m50 = Mouse(id="m2", pos=(10, 5), facing="right", speed=8, hp=50, coins=0, cheese=0, equipment={}, raw={"dashCooldown": 2})
+    assert defense_command(w, m50, turned_last_turn=True) == {"id": "m2", "facing": "left"}
+
+
+def test_attack_strips_immunity_and_never_breaks_immunity_for_harass():
+    from bot.world import Mouse
+    from ml.policy import _retaliation_risk
+
+    st = MLStrategy(Genome.baseline("g000"))
+    m_imm = Mouse(
+        id="m1", pos=(2, 5), facing="right", speed=8, hp=100, coins=0, cheese=0,
+        equipment={}, raw={"immunityTurns": 6, "dashCooldown": 0},
+    )
+    e1 = {
+        "id": "e1", "position": [6, 5], "facing": "right", "hp": 100,
+        "dashCooldown": 0, "immunityTurns": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"],
+    }
+    st.world.passable = {(x, 5) for x in range(0, 12)}
+    st.world.mice = [m_imm]
+    st.world.enemies = [e1]
+    # После атаки иммунитет спадает -> after_attack=True возвращает реальный риск (не 0)!
+    assert _retaliation_risk(st.world, m_imm, (7, 5), "other", target_dies=False, after_attack=True, max_cd=0) == 50
+    # Нелетальный харасс по 100-HP врагу НЕ срывает наш 6-ходовый иммунитет спавна!
+    assert st._plan_attacks_ml(set()) == {}
+
+
+def test_attack_accounts_for_enemy_phase3_cheese_heal():
+    from bot.world import Mouse
+
+    st = MLStrategy(Genome.baseline("g000"))
+    m = Mouse(id="m1", pos=(2, 5), facing="right", speed=8, hp=60, coins=0, cheese=0, equipment={}, raw={"dashCooldown": 0})
+    # Враг с 50 HP + сыр отлечится до 100 HP в фазе 3 ДО нашего удара -> не считаем его 1-мышиным киллом!
+    e_cheese = {
+        "id": "e1", "position": [6, 5], "facing": "right", "hp": 50,
+        "dashCooldown": 0, "immunityTurns": 0, "pocket": {"cheese": 1}, "equipment": {}, "seenBy": ["m1"],
+    }
+    threat = {
+        "id": "e2", "position": [0, 5], "facing": "right", "hp": 100,
+        "dashCooldown": 0, "immunityTurns": 0, "pocket": {}, "equipment": {}, "seenBy": [],
+    }
+    st.world.passable = {(x, 5) for x in range(0, 12)}
+    st.world.mice = [m]
+    st.world.enemies = [e_cheese, threat]
+    # Поскольку e1 отлечится до 100 HP, 50 урона не убивают его (а e2 сзади бьёт на 50, оставляя 10 HP) -> отказ от тычка!
+    assert st._plan_attacks_ml(set()) == {}
+    # Без сыра e1 гарантированно умирает от 50 урона -> убиваем!
+    e_cheese["pocket"]["cheese"] = 0
+    assert st._plan_attacks_ml(set()).get("m1", {}).get("target") == "e1"
+
+
+def test_reloading_mouse_kites_away_from_ready_enemy():
+    st = MLStrategy(Genome.baseline("g000"))
+    cells = [[x, 5] for x in range(0, 26)]
+    walls = [[x, 4] for x in range(0, 26)] + [[x, 6] for x in range(0, 26)]
+    arena = {
+        "roundId": "kite1", "turnNo": 20, "size": [400, 400], "cells": cells, "walls": walls,
+        "mice": [{
+            "id": "m1", "position": [12, 5], "facing": "right", "speed": 8, "hp": 60,
+            "immunityTurns": 0, "dashCooldown": 3, "pocket": {"coins": 0, "cheese": 0}, "equipment": {},
+        }],
+        "enemy": [{
+            "id": "e1", "position": [18, 5], "facing": "left", "speed": 8, "hp": 100,
+            "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"],
+        }],
+    }
+    cmds = st.decide(arena)
+    assert cmds and "path" in cmds[0]
+    # Перезаряжающаяся мышь (cd=3, 60 HP) кайтит ВЛЕВО (x < 12) из-под 11-клеточного рывка врага!
+    assert cmds[0]["path"][-1][0] < 12
+
+
+def test_ml_step_occ_prevents_same_step_chokepoint_collision():
+    st = MLStrategy(Genome.baseline("g000"))
+    cells = [[10, 4], [10, 6]] + [[x, 5] for x in range(10, 22)]
+    walls = [[9, 4], [11, 4], [9, 6], [11, 6], [9, 5]] + [[x, 4] for x in range(12, 22)] + [[x, 6] for x in range(12, 22)]
+    arena = {
+        "roundId": "ml_choke", "turnNo": 5, "size": [200, 200], "cells": cells, "walls": walls,
+        "mice": [
+            {"id": "a", "position": [10, 4], "speed": 8, "hp": 100, "facing": "down", "pocket": {}},
+            {"id": "b", "position": [10, 6], "speed": 8, "hp": 100, "facing": "up", "pocket": {}},
+        ],
+    }
+    cmds = st.decide(arena)
+    step_cells: set[tuple[int, tuple[int, int]]] = set()
+    for c in cmds:
+        for idx, pt in enumerate(c.get("path") or []):
+            key = (idx, (pt[0], pt[1]))
+            assert key not in step_cells
+            step_cells.add(key)

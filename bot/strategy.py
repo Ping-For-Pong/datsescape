@@ -14,7 +14,7 @@ import os
 from collections import deque
 from pathlib import Path
 
-from .combat import defense_command, plan_attacks, plan_chase
+from .combat import _in_fov_halfplane, defense_command, plan_attacks, plan_chase
 from .expedition import Expedition
 from .modes import RingRunner, ball_hunt, read_mode
 from .pathfinding import bfs_dist, dijkstra_dist, multi_source_dijkstra, path_from_tree
@@ -67,6 +67,7 @@ class Strategy:
         self.temp_block: dict[Cell, int] = {}
         self._frontier: set[Cell] = set()
         self._ends: set[Cell] = set()
+        self._step_occ: set[tuple[int, Cell]] = set()
         self._prev_mice: dict[str, Mouse] = {}
         self._checked_bags: dict[str, set[Cell]] = {}
         self._history: dict[str, list[Cell]] = {}
@@ -558,11 +559,15 @@ class Strategy:
             )
 
         prey = self._update_enemy_memory()
-        fighters = sum(1 for m in w.mice if m.hp > LOW_COMBAT_HP or m.has_armor or m.immunity_turns > 0)
+        fighters = sum(
+            (1.0 if (m.dash_cooldown <= 1 or m.immunity_turns > 0) else 0.35)
+            for m in w.mice
+            if m.hp > LOW_COMBAT_HP or m.has_armor or m.immunity_turns > 0
+        )
         near_enemies = sum(
             1
             for ep, _, _, _, eimm in prey
-            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
+            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 14 for m in w.mice)
         )
         outnumbered = near_enemies >= fighters + 2
         enemy_nearby = any(
@@ -594,6 +599,7 @@ class Strategy:
                 )
 
         self._ends = set()
+        self._step_occ = set()
         claimed: set[Cell] = set()
         claimed_flanks: set[tuple[Cell, int]] = set()
         commands: list[dict] = []
@@ -629,14 +635,30 @@ class Strategy:
             (sum(m.pos[0] for m in w.mice) / len(w.mice), sum(m.pos[1] for m in w.mice) / len(w.mice))
             if w.mice else None
         )
+        ready_enemy_positions = [
+            cell(e["position"])
+            for e in w.enemies
+            if e.get("position") is not None and int(e.get("dashCooldown", 0) or 0) <= 1
+        ]
         for m in ordered:
             if m.id in pre_cmds:
                 commands.append(pre_cmds[m.id])
                 continue
             cmd = None
-            if RING_PATROL and self.mode == "ring" and pack_center is not None and math.hypot(
-                m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]
-            ) > 14.0:
+            under_threat = (
+                m.immunity_turns == 0
+                and any(manhattan(m.pos, ep) <= 13 for ep in ready_enemy_positions)
+            )
+            skip_cohesion = under_threat and (
+                (m.hp <= LOW_COMBAT_HP and not m.has_armor) or m.dash_cooldown >= 2
+            )
+            if (
+                RING_PATROL
+                and self.mode == "ring"
+                and not skip_cohesion
+                and pack_center is not None
+                and math.hypot(m.pos[0] - pack_center[0], m.pos[1] - pack_center[1]) > 14.0
+            ):
                 safe_cells = [c for c in allowed if w.is_free(c) and c not in danger and c not in active_traps]
                 if safe_cells:
                     cohesion_tree, _ = bfs_dist(
@@ -666,6 +688,8 @@ class Strategy:
                 )
             if cmd:
                 if cmd.get("path"):
+                    for step_idx, pt in enumerate(cmd["path"]):
+                        self._step_occ.add((step_idx, tuple(pt)))
                     self._ends.add(tuple(cmd["path"][-1]))
                     self._ball_waits.pop(m.id, None)
                 else:
@@ -763,17 +787,26 @@ class Strategy:
                 if cmd is not None:
                     return cmd
 
-        # 1в. Критически раненая мышь (<=45 HP без брони) не лезет в ближний бой:
-        #     если враг с готовым рывком рядом (<=9 клеток) — отходим по проверенным клеткам!
-        if m.hp <= LOW_COMBAT_HP and not m.has_armor and m.immunity_turns == 0 and w.enemies:
-            near_threats = [
-                cell(e["position"])
+        # 1в. Кайтинг / отход для раненых (<=45 HP без брони) И перезаряжающихся мышей (cd >= 2) под угрозой!
+        if m.immunity_turns == 0 and w.enemies:
+            near_threat_info = [
+                (cell(e["position"]), str(e.get("facing", "")))
                 for e in w.enemies
                 if e.get("position") is not None
-                and manhattan(m.pos, cell(e["position"])) <= 9
+                and manhattan(m.pos, cell(e["position"])) <= 13
                 and int(e.get("dashCooldown", 0) or 0) <= 1
             ]
-            if near_threats:
+            wounded_retreat = m.hp <= LOW_COMBAT_HP and not m.has_armor
+            reloading_kite = m.dash_cooldown >= 2 and (
+                (m.hp <= 75 and not m.has_armor)
+                or len(near_threat_info) >= 2
+                or any(
+                    manhattan(m.pos, ep) <= 11 and _in_fov_halfplane(ep, ef, m.pos)
+                    for ep, ef in near_threat_info
+                )
+            )
+            if near_threat_info and (wounded_retreat or reloading_kite):
+                near_threats = [ep for ep, _ in near_threat_info]
                 retreat_cands = [
                     c for c in local_tree
                     if c in w.passable and c != m.pos and c not in self._ends and c not in danger_next
@@ -783,6 +816,7 @@ class Strategy:
                         retreat_cands,
                         key=lambda c: (
                             min(manhattan(c, ep) for ep in near_threats)
+                            + (4.0 if min(manhattan(c, ep) for ep in near_threats) >= 12 else 0.0)
                             + (3.0 if w.is_trodden(c) else 0.0)
                             - local_dist[c] * 0.1
                         ),
@@ -794,7 +828,7 @@ class Strategy:
                         if cmd is not None:
                             return cmd
 
-        # 2. Срочно подбираем мешок убитого врага прямо под ногами (≤4 шагов), прежде чем гнаться дальше!
+        # 2. Срочно подбираем мешок убитого врага прямо под ногами (≤5 шагов), прежде чем гнаться дальше!
         if not tight_home and not full_home:
             bag_near = self._pick_loot(
                 m, local_dist, pot, claimed, danger_next, max_range=5.0, bags_and_coins_only=True
@@ -804,11 +838,17 @@ class Strategy:
                 if cmd is not None:
                     return cmd
 
-        # 3. ОХОТА СТАИ НА ВРАГОВ: здоровые мыши окружают врага; в жёстком меньшинстве охотимся только на раненых (<=50 HP).
-        can_hunt = m.hp > LOW_COMBAT_HP or m.has_armor
+        # 3. ОХОТА СТАИ НА ВРАГОВ: только готовые к рывку (cd <= 1) или неуязвимые скауты; на КД не фидим!
+        can_hunt = (
+            (m.hp > LOW_COMBAT_HP or m.has_armor or m.immunity_turns >= 2)
+            and (m.dash_cooldown <= 1 or m.immunity_turns >= 2)
+        )
         hunt_prey = [p for p in prey if p[2] <= 50] if outnumbered else prey
         if can_hunt and hunt_prey and not tight_home and not full_home:
-            chase_cmd = plan_chase(w, m, hunt_prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks)
+            chase_cmd = plan_chase(
+                w, m, hunt_prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks,
+                step_occ=self._step_occ,
+            )
             if chase_cmd is not None:
                 return chase_cmd
 
@@ -1129,9 +1169,14 @@ class Strategy:
         return cmd
 
     def _finalize_path(self, m: Mouse, path: list[Cell], claimed: set[Cell]) -> dict | None:
-        while path and path[-1] in self._ends:
-            path.pop()
-        if not path:
+        p = list(path)
+        for idx, c in enumerate(p):
+            if (idx, c) in self._step_occ:
+                p = p[:idx]
+                break
+        while p and p[-1] in self._ends:
+            p.pop()
+        if not p:
             return None
-        claimed.add(path[-1])
-        return {"id": m.id, "path": [list(c) for c in path]}
+        claimed.add(p[-1])
+        return {"id": m.id, "path": [list(c) for c in p]}
