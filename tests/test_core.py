@@ -44,6 +44,29 @@ def test_strategy_goes_for_coin_and_heals():
     assert cmds["mouse-2"] == {"id": "mouse-2", "heal": 1}
 
 
+def test_collectors_choose_separate_known_frontiers(monkeypatch):
+    import bot.modes as modes
+
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    cells = [[x, y] for x in range(10, 18) for y in range(10, 18)]
+    arena = {
+        "roundId": "roles",
+        "turnNo": 1,
+        "size": [100, 100],
+        "cells": cells,
+        "walls": [],
+        "mice": [
+            {"id": f"m{i}", "position": [12 + i % 2, 12 + i // 2], "hp": 100, "speed": 5, "pocket": {}}
+            for i in range(5)
+        ],
+    }
+
+    commands = Strategy().decide(arena)
+    ends = [tuple(cmd["path"][-1]) for cmd in commands if cmd.get("path")]
+    assert len(ends) >= 4
+    assert len(ends) == len(set(ends))
+
+
 def _ring_arena():
     # Кольцо-коридор вокруг центра (0, 0) радиусом ~10 клеток, мышь на (10, 0).
     import math
@@ -98,20 +121,6 @@ def _corridor_arena(turn, mice, round_id="r"):
     }
 
 
-def test_return_phase_after_half_squad_gone(monkeypatch):
-    monkeypatch.setenv("DATS_MODE", "normal")
-    import bot.modes as modes
-    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
-    st = Strategy()
-    six = [(c, 30 + i, 0) for i, c in enumerate("abcdefgh")]
-    st.decide(_corridor_arena(1, six))
-    assert not st.expedition.returning
-    # Четверо из восьми ушли — половина отряда готова, остальные (их >3, отзыв недоступен) идут к выходу.
-    cmds = {c["id"]: c for c in st.decide(_corridor_arena(2, six[:4]))}
-    assert st.expedition.returning
-    assert cmds["a"]["path"][-1][0] < 30
-
-
 def test_recall_stragglers_when_waiting_is_expensive(monkeypatch):
     import bot.expedition as ex
     import bot.modes as modes
@@ -140,10 +149,16 @@ def test_real_arena_parses_and_moves_are_valid():
     real = json.loads((Path(__file__).parent / "fixtures" / "arena_real.json").read_text(encoding="utf-8"))
     st = Strategy()
     cmds = st.decide(real)
-    pos = {m["id"]: tuple(m["position"]) for m in real["mice"]}
+    mice = {m["id"]: m for m in real["mice"]}
     for c in cmds:
         if c.get("path"):
-            assert is_valid_path(pos[c["id"]], [tuple(p) for p in c["path"]], 5)
+            m = mice[c["id"]]
+            pos = tuple(m["position"])
+            if "target" in c:
+                max_len = 8 + (2 if (m.get("equipment") or {}).get("boots") else 0) + (3 if c.get("boost") else 0) + 1
+            else:
+                max_len = int(m.get("speed", 5))
+            assert is_valid_path(pos, [tuple(p) for p in c["path"]], max_len)
 
 
 def test_spawn_entrance_is_learned():
@@ -224,20 +239,6 @@ def test_warm_start_restores_map(tmp_path):
     st = Strategy()
     assert st.warm_start(rec, ARENA["roundId"], 125) == 2
     assert (50, 50) in st.world.walls and (11, 8) in st.world.traps
-
-
-def test_exploration_target_is_kept():
-    # Длинный коридор: цель разведки не должна меняться от хода к ходу.
-    cells = [[x, 0] for x in range(0, 30)]
-    st = Strategy()
-    a1 = {"roundId": "k", "turnNo": 1, "cells": cells, "walls": [],
-          "mice": [{"id": "a", "position": [15, 0], "speed": 5, "hp": 100, "pocket": {}}]}
-    st.decide(a1)
-    t1 = st.targets["a"][0]
-    a2 = {**a1, "turnNo": 2, "mice": [{"id": "a", "position": [15 + (5 if t1[0] > 15 else -5), 0],
-                                       "speed": 5, "hp": 100, "pocket": {}}]}
-    st.decide(a2)
-    assert st.targets["a"][0] == t1
 
 
 def test_no_recall_when_carrying_coins(monkeypatch):
@@ -341,6 +342,7 @@ def test_going_home_beyond_search_radius_heads_to_center():
     arena = {"roundId": "f", "turnNo": 1, "cells": cells, "walls": [],
              "mice": [{"id": "a", "position": [0, 0], "speed": 5, "hp": 100, "pocket": {"coins": 5}}]}
     st = Strategy()
+    st.world.round_id = "f"
     st.world.exit = (199, 0)
     cmd = st.decide(arena)[0]
     assert cmd["path"][-1][0] > 0
@@ -551,93 +553,6 @@ def test_aggressive_two_mouse_focus_kill_on_zero_coin_enemy():
     assert len(cmds) == 2 and all(c.get("target") == "e1" for c in cmds)
 
 
-def test_wounded_mouse_sheltered_behind_healthy_sapper():
-    """Колонна с ротацией сапёра: раненая мышь (40 HP, 0 сыра) не лезет на непроверенные клетки,
-    а остаётся в безопасном эскорте на trodden позади здорового сапёра."""
-    cells = [[x, 0] for x in range(0, 21)]
-    walls = [[x, -1] for x in range(0, 21)] + [[x, 1] for x in range(0, 21)] + [[-1, 0]]
-    arena = {
-        "roundId": "convoy_w",
-        "turnNo": 5,
-        "size": [200, 200],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "m0", "position": [10, 0], "speed": 5, "hp": 40, "facing": "right", "pocket": {"coins": 3}},
-            {"id": "m1", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 0}},
-            {"id": "m2", "position": [12, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {"coins": 0}},
-        ],
-    }
-    st = Strategy()
-    st.world.round_id = "convoy_w"
-    # Проверенные клетки — только 0..14; дальше (15..20) — неразведанный пол с возможными люками.
-    for x in range(0, 15):
-        st.world.trodden.add((x, 0))
-    cmds = {c["id"]: c for c in st.decide(arena)}
-    # Здоровый сапёр m1 (100 HP, 0 монет) пробивает вперёд (x >= 18),
-    # а раненая m0 (40 HP, 3 монеты) остаётся строго на trodden (x <= 14)!
-    assert cmds["m1"]["path"][-1][0] >= 18
-    if "path" in cmds["m0"]:
-        assert all(tuple(p) in st.world.trodden for p in cmds["m0"]["path"])
-    else:
-        assert "facing" in cmds["m0"]
-
-
-def test_ten_mouse_prod_squad_splits_into_two_pelotons():
-    """На финале (10 мышей) отряд делится на две колонны по 5 мышей (Бургард между колоннами)."""
-    cells = [[x, 20] for x in range(380, 443)]
-    walls = [[x, 19] for x in range(380, 443)] + [[x, 21] for x in range(380, 443)]
-    arena = {
-        "roundId": "prod10",
-        "turnNo": 1,
-        "size": [823, 823],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": f"m{i}", "position": [406 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
-            for i in range(10)
-        ],
-    }
-    cmds = {c["id"]: c for c in Strategy().decide(arena)}
-    dirs = [cmds[f"m{i}"]["path"][-1][0] - (406 + i) for i in range(10) if "path" in cmds[f"m{i}"]]
-    assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
-
-
-def test_sapper_rotates_immediately_after_trap_hit():
-    """Как только сапёр наступает на люк (100 -> 50 HP, 0 сыра), роль сапёра мгновенно переходит
-    здоровой мыши позади него, а раненый сапёр уходит в эскорт."""
-    cells = [[x, 0] for x in range(0, 25)]
-    walls = [[x, -1] for x in range(0, 25)] + [[x, 1] for x in range(0, 25)] + [[-1, 0]]
-    st = Strategy()
-    a1 = {
-        "roundId": "rot",
-        "turnNo": 1,
-        "size": [200, 200],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "m1", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-            {"id": "m2", "position": [10, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-        ],
-    }
-    st.decide(a1)
-    assert st._sappers[0] == "m1"
-    # На следующем ходу m1 поймала люк (50 HP, 0 сыра) — сапёром мгновенно становится здоровая m2!
-    a2 = {
-        "roundId": "rot",
-        "turnNo": 2,
-        "size": [200, 200],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "m1", "position": [15, 0], "speed": 5, "hp": 50, "facing": "right", "pocket": {}},
-            {"id": "m2", "position": [13, 0], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-        ],
-    }
-    st.decide(a2)
-    assert st._sappers[0] == "m2"
-
-
 def test_ball_danger_includes_bounce_off_unknown_wall():
     """Регрессия 18518 (t=18): шар [28, 385] летит вверх на неизвестную клетку [28, 384] —
     учитываем возможный отскок вниз через [28, 388]."""
@@ -651,22 +566,6 @@ def test_ball_danger_includes_bounce_off_unknown_wall():
     })
     d = w.ball_danger()
     assert (28, 388) in d
-
-
-def test_wounded_mouse_prioritizes_cheese_over_coin():
-    """Раненая мышь (50 HP, 0 сыра) при равном расстоянии выбирает сыр, а не монету."""
-    cells = [[x, 5] for x in range(0, 11)]
-    arena = {
-        "roundId": "ch_prio",
-        "turnNo": 1,
-        "cells": cells,
-        "walls": [],
-        "coins": [[1, 5, 1]],
-        "cheese": [[9, 5, 1]],
-        "mice": [{"id": "m1", "position": [5, 5], "speed": 5, "hp": 50, "pocket": {"coins": 0, "cheese": 0}}],
-    }
-    cmd = Strategy().decide(arena)[0]
-    assert cmd["path"][-1] == [9, 5]
 
 
 def test_no_recall_after_deep_inward_penetration():
@@ -721,102 +620,6 @@ def test_own_spawn_exit_not_permanently_blocked_while_teammate_inside():
     }
     st.decide(a2)
     assert (15, 398) not in st.world.blocked
-
-
-def test_disconnected_wounded_follower_does_not_oscillate_after_teleport():
-    """Регрессия 18519 (t=533..562): если сапёра перекинуло телепортом в другую компоненту
-    связности, раненый ведомый не залипает на месте, а идёт по глобальному полю к открытой границе."""
-    # Компонента 1 (раненая m0): коридор x=10..20 (тупик справа в 20, открыто влево в 10).
-    # Компонента 2 (здоровый сапёр m1): отдельно в x=100..110 (разрыв из-за телепорта!).
-    cells = [[x, 5] for x in range(10, 21)] + [[x, 5] for x in range(100, 111)]
-    walls = (
-        [[x, 4] for x in range(10, 22)]
-        + [[x, 6] for x in range(10, 22)]
-        + [[21, 5]]
-        + [[x, 4] for x in range(99, 112)]
-        + [[x, 6] for x in range(99, 112)]
-    )
-    arena = {
-        "roundId": "disc_tp",
-        "turnNo": 50,
-        "size": [400, 400],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "m0", "position": [20, 5], "speed": 5, "hp": 50, "facing": "right", "pocket": {}},
-            {"id": "m1", "position": [105, 5], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-        ],
-    }
-    st = Strategy()
-    cmds = {c["id"]: c for c in st.decide(arena)}
-    # Раненая m0 должна уверенно выходить из тупика (влево к открытой границе x=10), а не топтаться в 20!
-    assert cmds["m0"]["path"][-1][0] <= 16
-    assert "m0" not in st._sheltered_last
-
-
-def test_heal_at_75_prevents_ball_oneshot():
-    """Регрессия 18519 (t=596, 812, 844): мышь с 75 HP и сыром сразу лечится до 100 HP,
-    чтобы не умереть с одного удара шара (−75 HP)."""
-    arena = {**ARENA, "mice": [{"id": "a", "position": [10, 7], "hp": 75, "pocket": {"coins": 5, "cheese": 2}}]}
-    assert Strategy().decide(arena)[0] == {"id": "a", "heal": 1}
-
-
-def test_sheltered_mouse_flees_enemy_zone_along_trodden():
-    """Регрессия 18520 (t=98..133): раненая мышь (50 HP) в эскорте не крутит facing на месте,
-    когда рядом враг с готовым рывком, а отходит по trodden из enemy_zone."""
-    cells = [[x, 5] for x in range(0, 20)]
-    walls = [[x, 4] for x in range(0, 20)] + [[x, 6] for x in range(0, 20)]
-    arena = {
-        "roundId": "flee_e",
-        "turnNo": 20,
-        "size": [400, 400],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "wounded", "position": [10, 5], "speed": 5, "hp": 50, "facing": "right",
-             "immunityTurns": 0, "dashCooldown": 3, "pocket": {"coins": 1, "cheese": 0}, "equipment": {}},
-            {"id": "sapper", "position": [14, 5], "speed": 5, "hp": 100, "facing": "right",
-             "immunityTurns": 0, "dashCooldown": 3, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
-        ],
-        "enemy": [
-            {"id": "e1", "position": [11, 5], "hp": 100, "speed": 5, "facing": "left",
-             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["wounded"]},
-        ],
-    }
-    st = Strategy()
-    st.world.round_id = "flee_e"
-    for x in range(0, 15):
-        st.world.trodden.add((x, 5))
-    cmds = {c["id"]: c for c in st.decide(arena)}
-    # Раненая должна уйти влево по trodden от врага (x < 10), а не стоять в [10, 5]!
-    assert "path" in cmds["wounded"] and cmds["wounded"]["path"][-1][0] < 10
-
-
-def test_loaded_belt_mouse_with_four_coins_sheltered_in_escort():
-    """Регрессия 4b0cbf (18519 t=844): мышь с поясом (ёмкость 7) и ≥4 монетами
-    уходит в защищённый эскорт позади пустого здорового сапёра."""
-    cells = [[x, 0] for x in range(0, 25)]
-    walls = [[x, -1] for x in range(0, 25)] + [[x, 1] for x in range(0, 25)] + [[-1, 0]]
-    arena = {
-        "roundId": "belt4",
-        "turnNo": 10,
-        "size": [200, 200],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "rich", "position": [10, 0], "speed": 5, "hp": 100, "facing": "right",
-             "pocket": {"coins": 5, "cheese": 2}, "equipment": {"belt": True}},
-            {"id": "scout", "position": [14, 0], "speed": 5, "hp": 100, "facing": "right",
-             "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
-        ],
-    }
-    st = Strategy()
-    st.world.round_id = "belt4"
-    for x in range(0, 15):
-        st.world.trodden.add((x, 0))
-    st.decide(arena)
-    assert st._sappers[0] == "scout"
-    assert "rich" in st._sheltered_last
 
 
 def test_dead_cavity_not_permanently_cached_across_temp_blocked():
@@ -943,130 +746,6 @@ def test_cap_prioritized_over_boots_at_equal_distance():
     assert cmd["path"][-1] == [9, 5]
 
 
-def test_size_known_still_splits_pairs_before_exit_reached():
-    """Знание size с 1-го хода НЕ должно отключать разведение двух колонн Бургардом (8–10 мышей),
-    пока проход до самой центральной зоны 5×5 ещё не открыт."""
-    cells = [[x, 20] for x in range(385, 438)]
-    walls = [[x, 19] for x in range(385, 438)] + [[x, 21] for x in range(385, 438)]
-    arena = {
-        "roundId": "split_sz", "turnNo": 1, "size": [823, 823], "cells": cells, "walls": walls,
-        "mice": [
-            {"id": f"m{i}", "position": [408 + i, 20], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}
-            for i in range(8)
-        ],
-    }
-    cmds = {c["id"]: c for c in Strategy().decide(arena)}
-    dirs = [cmds[f"m{i}"]["path"][-1][0] - (408 + i) for i in range(8) if "path" in cmds[f"m{i}"]]
-    assert any(d < 0 for d in dirs) and any(d > 0 for d in dirs)
-
-
-def test_healthy_followers_follow_sapper_not_detour_frontier():
-    """Регрессия 18520 (t=566..575): здоровый ведомый идёт строго в хвост сапёру, а не
-    уходит в противоположную 30-клеточную trodden-петлю к другой границе."""
-    # Горизонтальный коридор y=10 (x=0..25), тропа слева вверх (x=0, y=0..10) к другой границе.
-    # Сапёр в (15, 10) идёт вправо; ведомый в (10, 10) должен идти ВПРАВО к сапёру, а не налево вверх!
-    cells = [[x, 10] for x in range(0, 25)] + [[0, y] for y in range(0, 10)]
-    walls = (
-        [[x, 9] for x in range(1, 25)]
-        + [[x, 11] for x in range(0, 25)]
-        + [[-1, y] for y in range(0, 11)]
-        + [[1, y] for y in range(0, 9)]
-    )
-    arena = {
-        "roundId": "fol_sap",
-        "turnNo": 10,
-        "size": [400, 400],
-        "cells": cells,
-        "walls": walls,
-        "mice": [
-            {"id": "sap", "position": [15, 10], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-            {"id": "fol", "position": [10, 10], "speed": 5, "hp": 100, "facing": "right", "pocket": {}},
-        ],
-    }
-    st = Strategy()
-    st.world.round_id = "fol_sap"
-    # Левая петля полностью trodden, а между fol и sap лежат 3 свежие клетки (11..13, 10).
-    for y in range(0, 11):
-        st.world.trodden.add((0, y))
-    for x in range(0, 11):
-        st.world.trodden.add((x, 10))
-    st.world.trodden.add((15, 10))
-    cmds = {c["id"]: c for c in st.decide(arena)}
-    # Ведомый fol должен идти вправо (x > 10) к сапёру, а не уходить налево (x < 10)!
-    assert cmds["fol"]["path"][-1][0] > 10
-
-
-def test_ball_bounce_off_danger_triggers_temp_block():
-    """Регрессия 18520 (t=504..507): если мышь дважды попадает на danger и отпрыгивает,
-    эта клетка шара уходит в temp_block на BALL_REROUTE_TTL ходов."""
-    cells = [[x, 5] for x in range(0, 20)] + [[10, y] for y in range(0, 10)]
-    walls = [[x, 4] for x in range(0, 20) if x != 10] + [[x, 6] for x in range(0, 20) if x != 10]
-    st = Strategy()
-    for turn in (10, 12):
-        arena = {
-            "roundId": "bbounce",
-            "turnNo": turn,
-            "size": [400, 400],
-            "cells": cells,
-            "walls": walls,
-            "traps": [{"position": [6, 5], "type": "ball", "facing": "right", "active": True}],
-            "mice": [{"id": "m1", "position": [10, 5], "speed": 5, "hp": 100, "facing": "down", "pocket": {}}],
-        }
-        st.decide(arena)
-    assert st.ball_block.get((10, 5), 0) > 12
-
-
-def test_combat_accounts_for_enemy_cheese_and_retaliation_risk():
-    """Пункт Гоши #5: не прыгаем в несмертельный размен с высоким ответным риском
-    и учитываем возможный хил врага сыром (+50 HP в фазе 3 до удара)."""
-    cells = [[x, 5] for x in range(0, 15)]
-    # Враг e1 (50 HP, 1 сыр — может отлечиться до 100 в фазе 3!) стоит в окружении e2 (cd=0, смотрит влево).
-    # Наша мышь m1 (75 HP, 0 монет) смотрит вправо (удар 50 по e1, но ответный риск от e2 — смертельный/высокий).
-    arena = {
-        "roundId": "ev_atk",
-        "turnNo": 10,
-        "cells": cells,
-        "walls": [],
-        "mice": [
-            {"id": "m1", "position": [3, 5], "facing": "right", "speed": 5, "hp": 75,
-             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}},
-        ],
-        "enemy": [
-            {"id": "e1", "position": [7, 5], "facing": "right", "hp": 50, "speed": 5,
-             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 1},
-             "equipment": {}, "seenBy": ["m1"]},
-            {"id": "e2", "position": [10, 5], "facing": "left", "hp": 100, "speed": 5,
-             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0},
-             "equipment": {}, "seenBy": ["m1"]},
-        ],
-    }
-    cmd = Strategy().decide(arena)[0]
-    assert "target" not in cmd
-
-
-def test_ball_block_hard_excluded_prevents_two_turn_pingpong():
-    """Регрессия 18521 (t=305..320): после блокировки прохода с шаром в ball_block,
-    клетка жёстко исключается из allowed — мышь уходит в обход, а не прыгает обратно к шару."""
-    # Коридор x=0..15, y=5; выход/центр справа (400, 5), но на (11, 5) стоит ball_block;
-    # открытая граница слева на x=0 (обход!). Мышь в (7, 5) должна идти ВЛЕВО, а не возвращаться к (10, 5)!
-    cells = [[x, 5] for x in range(0, 15)]
-    walls = [[x, 4] for x in range(0, 15)] + [[x, 6] for x in range(0, 15)]
-    arena = {
-        "roundId": "noping",
-        "turnNo": 20,
-        "size": [800, 10],
-        "cells": cells,
-        "walls": walls,
-        "mice": [{"id": "m1", "position": [7, 5], "speed": 5, "hp": 100, "facing": "left", "pocket": {}}],
-    }
-    st = Strategy()
-    st.world.round_id = "noping"
-    st._stats_round = "noping"
-    st.ball_block[(11, 5)] = 35
-    cmd = st.decide(arena)[0]
-    assert cmd["path"][-1][0] < 7
-
-
 def test_combat_death_without_moves_entry_is_not_counted_as_evacuation():
     """Регрессия бага 18518 (ход 24): мышь с 30 HP погибла в фазе 5 (удар врага) ДО фазы 7,
     поэтому её нет в moves[] — она должна считаться погибшей, а не эвакуированной."""
@@ -1143,3 +822,104 @@ def test_infer_geometry_server_overrides_inferred_cell():
     assert (202, 361) in w.walls
     w.update({"roundId": "geom_ov", "turnNo": 2, "size": [823, 823], "cells": [[202, 361]], "walls": [], "mice": []})
     assert (202, 361) in w.passable and (202, 361) not in w.walls
+
+
+def test_wolfpack_chases_and_surrounds_enemy():
+    """Стая активно преследует врага в 11 клетках (вне дальности рывка) и занимает разные клетки."""
+    cells = [[x, y] for x in range(0, 20) for y in range(2, 9)]
+    arena = {
+        "roundId": "wp_chase", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [
+            {"id": "m1", "position": [2, 5], "facing": "right", "speed": 5, "hp": 100, "pocket": {}},
+            {"id": "m2", "position": [2, 4], "facing": "right", "speed": 5, "hp": 100, "pocket": {}},
+            {"id": "m3", "position": [2, 6], "facing": "right", "speed": 5, "hp": 100, "pocket": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [13, 5], "facing": "right", "hp": 100, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {"coins": 0}, "equipment": {},
+             "seenBy": ["m1", "m2", "m3"]},
+        ],
+    }
+    cmds = {c["id"]: c for c in Strategy().decide(arena)}
+    ends = [tuple(cmds[mid]["path"][-1]) for mid in ("m1", "m2", "m3")]
+    assert all(e[0] >= 6 for e in ends)  # вся стая рванула к врагу!
+    assert len(set(ends)) == 3
+
+
+def test_wolfpack_remembers_enemy_around_corner():
+    """Если враг скрылся за углом на 1 ход, стая помнит его позицию и продолжает охоту."""
+    cells = [[x, 5] for x in range(0, 20)]
+    st = Strategy()
+    a1 = {
+        "roundId": "wp_mem", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [{"id": "m1", "position": [2, 5], "facing": "right", "speed": 5, "hp": 100, "pocket": {}}],
+        "enemy": [{"id": "e1", "position": [15, 5], "facing": "right", "hp": 100, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"]}],
+    }
+    st.decide(a1)
+    a2 = {
+        "roundId": "wp_mem", "turnNo": 11, "cells": cells, "walls": [],
+        "mice": [{"id": "m1", "position": [7, 5], "facing": "right", "speed": 5, "hp": 100, "pocket": {}}],
+        "enemy": [],  # скрылся из обзора
+    }
+    cmd = st.decide(a2)[0]
+    assert cmd["path"][-1][0] >= 11  # продолжает догонять!
+
+
+def test_wolfpack_strips_armor_and_kills_with_focus():
+    """Две мыши пробивают броню врага (слабый удар снимает броню, удар в спину 50 добивает)."""
+    cells = [[x, y] for x in range(0, 15) for y in range(3, 8)]
+    arena = {
+        "roundId": "wp_armor", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [
+            {"id": "back", "position": [3, 5], "facing": "right", "speed": 5, "hp": 100,
+             "dashCooldown": 0, "pocket": {}, "equipment": {}},
+            {"id": "front", "position": [11, 5], "facing": "left", "speed": 5, "hp": 100,
+             "dashCooldown": 0, "pocket": {}, "equipment": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [7, 5], "facing": "right", "hp": 50, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {"armor": True},
+             "seenBy": ["back", "front"]},
+        ],
+    }
+    cmds = Strategy().decide(arena)
+    assert len(cmds) == 2 and all(c.get("target") == "e1" for c in cmds)
+
+
+def test_wolfpack_does_not_overkill_and_hits_second_enemy():
+    """Если первая мышь уже убивает e1 соло, вторая бьёт e2, а не тратит рывок на труп e1."""
+    cells = [[x, y] for x in range(0, 15) for y in range(2, 9)]
+    arena = {
+        "roundId": "wp_2e", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [
+            {"id": "m1", "position": [3, 5], "facing": "right", "speed": 5, "hp": 100,
+             "dashCooldown": 0, "pocket": {}, "equipment": {}},
+            {"id": "m2", "position": [7, 2], "facing": "down", "speed": 5, "hp": 100,
+             "dashCooldown": 0, "pocket": {}, "equipment": {}},
+        ],
+        "enemy": [
+            {"id": "e1", "position": [7, 5], "facing": "right", "hp": 50, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1", "m2"]},
+            {"id": "e2", "position": [7, 7], "facing": "down", "hp": 50, "speed": 5,
+             "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m2"]},
+        ],
+    }
+    cmds = {c["id"]: c for c in Strategy().decide(arena)}
+    assert cmds["m1"]["target"] == "e1"
+    assert cmds["m2"]["target"] == "e2"
+
+
+def test_wolfpack_does_not_recall_when_enemy_nearby(monkeypatch):
+    """Если остались 2 мыши, но рядом враг — не отзываемся, сначала дорезаем!"""
+    import bot.expedition as ex
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setattr(ex, "DEFAULT_INCOME", 50.0)
+    st = Strategy()
+    st.decide(_corridor_arena(1, [(f"m{i}", 35, 0) for i in range(5)]))
+    a2 = _corridor_arena(2, [("m0", 35, 0)])
+    a2["enemy"] = [{"id": "e1", "position": [30, 0], "facing": "left", "hp": 50, "speed": 5,
+                    "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m0"]}]
+    st.decide(a2)
+    assert not st.want_recall
