@@ -530,19 +530,19 @@ class Strategy:
             )
 
         prey = self._update_enemy_memory()
-        fighters = sum(1 for m in w.mice if m.hp > LOW_COMBAT_HP or m.has_armor)
+        fighters = sum(1 for m in w.mice if m.hp > LOW_COMBAT_HP or m.has_armor or m.immunity_turns > 0)
         near_enemies = sum(
             1
-            for ep, _, _, _, _ in prey
-            if any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
+            for ep, _, _, _, eimm in prey
+            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
         )
         outnumbered = near_enemies >= fighters + 2
         enemy_nearby = any(
-            abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
-            for ep, _, _, _, _ in prey
+            eimm <= 3 and abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
+            for ep, _, _, _, eimm in prey
             for m in w.mice
         )
-        all_wounded = bool(w.mice) and all(m.hp <= LOW_HP for m in w.mice)
+        all_wounded = bool(w.mice) and all(m.hp <= LOW_HP and m.immunity_turns == 0 for m in w.mice)
         runner = self.ring.pick(w) if self.mode == "ring" else None
         # Не отзываем, пока рядом есть враги И мы способны их дорезать; но в меньшинстве или с раненым огрызком
         # сразу отзываем, чтобы не дарить врагам бесплатные киллы и быстрее выйти полным отрядом 5×100 HP!
@@ -712,7 +712,7 @@ class Strategy:
 
         # 1в. Критически раненая мышь (<=45 HP без брони) не лезет в ближний бой:
         #     если враг с готовым рывком рядом (<=9 клеток) — отходим по проверенным клеткам!
-        if m.hp <= LOW_COMBAT_HP and not m.has_armor and w.enemies:
+        if m.hp <= LOW_COMBAT_HP and not m.has_armor and m.immunity_turns == 0 and w.enemies:
             near_threats = [
                 cell(e["position"])
                 for e in w.enemies

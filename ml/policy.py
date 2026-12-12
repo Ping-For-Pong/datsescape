@@ -933,23 +933,23 @@ class MLStrategy:
             scout_id, wounded_field, follower_field = pick_scout_and_fields()
 
         prey = self._update_enemy_memory()
-        fighters = sum(1 for m in w.mice if m.hp > low_combat_hp or m.has_armor)
+        fighters = sum(1 for m in w.mice if m.hp > low_combat_hp or m.has_armor or m.immunity_turns > 0)
         near_enemies = sum(
             1
-            for ep, _, _, _, _ in prey
-            if any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
+            for ep, _, _, _, eimm in prey
+            if eimm <= 3 and any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
         )
         outnumbered = near_enemies >= fighters + int(round(g["outnumbered_margin"]))
         enemy_nearby = any(
-            abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
-            for ep, _, _, _, _ in prey
+            eimm <= 3 and abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
+            for ep, _, _, _, eimm in prey
             for m in w.mice
         )
-        all_wounded = bool(w.mice) and all(m.hp <= low_combat_hp + 5 for m in w.mice)
-        # Ген recall_aggression управляет, насколько охотно мы отзываем слабый огрызок 1–2 мышей.
+        all_wounded = bool(w.mice) and all(m.hp <= low_combat_hp + 5 and m.immunity_turns == 0 for m in w.mice)
+        # Ген recall_aggression управляет, насколько охотно мы отзываем слабый огрызок отряда.
         extra_recall = (
             g["recall_aggression"] >= 0.65
-            and 0 < len(w.mice) <= 2
+            and 0 < len(w.mice) < self.expedition.recall_threshold
             and sum(m.coins for m in w.mice) == 0
             and all_wounded
             and (ROUND_TURNS - w.turn) > 120
@@ -988,7 +988,8 @@ class MLStrategy:
                 round(sum(m.pos[0] for m in w.mice) / len(w.mice)),
                 round(sum(m.pos[1] for m in w.mice) / len(w.mice)),
             )
-        ally_ratio = (fighters - near_enemies) / 5.0
+        squad_norm = max(5.0, float(self.expedition.initial or 7))
+        ally_ratio = (fighters - near_enemies) / squad_norm
 
         ordered = sorted(w.mice, key=lambda m: pot.get(m.pos, 9999.0))
         for m in ordered:
@@ -1133,8 +1134,8 @@ class MLStrategy:
                     sc = self._score_candidate(m, exit_cell, ally_ratio, min_enemy_dist, base_u, 0.0)
                     candidates.append((sc, cmd, best_ch[1]))
 
-        # Кандидат B: Отступление при критическом HP рядом с врагом
-        if m.hp <= low_combat_hp and not m.has_armor and w.enemies:
+        # Кандидат B: Отступление при критическом HP рядом с врагом (под иммунитетом не отступаем!)
+        if m.hp <= low_combat_hp and not m.has_armor and m.immunity_turns == 0 and w.enemies:
             near_threats = [
                 cell(e["position"])
                 for e in w.enemies

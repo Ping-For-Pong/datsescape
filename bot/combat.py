@@ -320,8 +320,12 @@ def plan_chase(
     tree, dist = bfs_dist(m.pos, can_walk, max_dist=26)
 
     # Выбираем лучшую достижимую цель (ближе, раненая, с монетами, без долгого иммунитета).
+    # При 8-ходовом иммунитете нет смысла гоняться за неуязвимым врагом (e_imm >= 4): лучше идти в центр или бить уязвимых.
+    # При отряде из 7 мышей: если 3+ фланга цели уже заняты союзниками, остальные мыши переключаются на 2-го врага!
     best_prey: tuple[float, Cell, str, int] | None = None
     for ep, ef, e_hp, e_coins, e_imm in prey_list:
+        if e_imm >= 4 and e_coins < 3:
+            continue
         if ep in dist:
             d = dist[ep]
         else:
@@ -331,8 +335,9 @@ def plan_chase(
             if not nb_ds:
                 continue
             d = min(nb_ds) + 1
-        # Если у врага долгий иммунитет (4–5 ходов) и он далеко, приоритет чуть ниже, но всё равно преследуем!
-        score = d - (100.0 - e_hp) * 0.08 - e_coins * 1.5 + max(0, e_imm - 1) * 2.5
+        flanks_taken = sum(1 for f_i in range(4) if (ep, f_i) in claimed_flanks)
+        crowd_pen = (14.0 + flanks_taken * 2.5) if flanks_taken >= 3 else flanks_taken * 1.5
+        score = d - (100.0 - e_hp) * 0.08 - e_coins * 1.5 + max(0, e_imm - 1) * 2.5 + crowd_pen
         if best_prey is None or score < best_prey[0]:
             best_prey = (score, ep, ef, e_imm)
 

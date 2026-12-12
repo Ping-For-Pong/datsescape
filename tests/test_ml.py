@@ -190,3 +190,24 @@ def test_ml_strategy_counts_traps_in_expedition_result():
     assert res is not None
     assert res.traps == 2
     assert st.stats["traps"] == 2
+
+
+def test_plan_chase_ignores_long_immunity_and_splits_7_mice_across_targets():
+    from bot.combat import plan_chase
+    from bot.world import Mouse, World
+
+    w = World()
+    w.passable = {(x, y) for x in range(10, 30) for y in range(10, 30)}
+    m = Mouse(id="m1", pos=(20, 20), facing="right", speed=5, hp=100, coins=0, cheese=0, equipment={}, raw={})
+
+    # Враг с 7 ходами иммунитета (свежий респаун) и без монет — не гоняемся впустую!
+    cmd_imm = plan_chase(w, m, [((24, 20), "left", 100.0, 0, 7)], set(), set(), set(), set(), set())
+    assert cmd_imm is None
+
+    # 7 мышей: если на цели e1 уже занято 3 фланга, 4-я+ мышь переключается на цель e2!
+    e1, e2 = (23, 20), (16, 20)
+    claimed = {(e1, 0), (e1, 1), (e1, 2)}
+    prey = [(e1, "left", 100.0, 0, 0), (e2, "right", 100.0, 0, 0)]
+    cmd_split = plan_chase(w, m, prey, set(), set(), set(), set(), claimed)
+    assert cmd_split is not None
+    assert cmd_split["path"][-1][0] < 20  # пошла влево к e2, а не толпится 4-й у e1!
