@@ -48,6 +48,8 @@
   <div class="stats">
     <div class="stat"><div class="lbl">сдано монет</div><div class="big" id="sDelivered">0</div></div>
     <div class="stat"><div class="lbl">эвакуировано</div><div class="big" id="sEvac">0</div></div>
+    <div class="stat"><div class="lbl">убийства (оценка)</div><div class="big" style="color:var(--ours)" id="sKills">0</div></div>
+    <div class="stat"><div class="lbl">удары (рывки)</div><div class="big" id="sHits">0</div></div>
     <div class="stat"><div class="lbl">потеряно монет</div><div class="big" id="sLost">0</div></div>
     <div class="stat"><div class="lbl">погибло</div><div class="big" id="sDead">0</div></div>
   </div>
@@ -67,6 +69,7 @@
     <span class="sw" style="background:#ff9f43"></span>сыр
     <span class="sw" style="background:var(--ball)"></span>шар и куда покатится (6 кл.)
     <span class="sw" style="background:#ff3b3b;border-radius:0"></span>люк (×) / гибель (☠)
+    <span class="sw" style="background:var(--coin);border-radius:0"></span>убийство врага (⚔)
     <span class="sw" style="background:#3f5f86"></span>видно сейчас
     <span class="sw" style="background:#8a8f99"></span>стена
     <span class="sw" style="border:2px dashed #6fb3ff;background:none"></span>центр (выход), оценка бота
@@ -87,9 +90,12 @@ let cur = 0, timer = null, dragging = null, baseFrame = -1, userMoved = false;
 
 function newRound(id) {
   return { id, offset: 0, frames: [], firstCell: new Int32Array(N * N).fill(-1), firstWall: new Int32Array(N * N).fill(-1),
-           trails: {}, deaths: [], evacs: [], hatches: [], stats: [], prev: {}, center: null, mapSize: null, tail: '' };
+           trails: {}, deaths: [], evacs: [], kills: [], hatches: [], stats: [], prev: {}, prevEnemies: {}, prevBags: new Set(),
+           lastMove: null, center: null, mapSize: null, tail: '' };
 }
 const inGrid = (x, y) => x >= 0 && y >= 0 && x < N && y < N;
+const OPP = { up: 'down', down: 'up', left: 'right', right: 'left' };
+const strikeDmg = (af, tf) => (af === tf ? 50 : af === OPP[tf] ? 20 : 30);
 
 function inferGeometry(i, changed) {
   if (!changed.length) return;
@@ -168,10 +174,33 @@ function ingest(f) {
   inferGeometry(i, changed);
   const mice = {}; for (const m of f.mice || []) mice[m.id] = m;
   const moves = {}; for (const m of f.moves || []) moves[m.mouseId] = m;
+  const curEnemies = {}; for (const e of f.enemy || []) curEnemies[e.id] = e;
+  const curBags = new Set((f.bags || []).map(b => { const p = Array.isArray(b) ? b : b.position; return p ? `${p[0]},${p[1]}` : ''; }));
   const ballHit = new Set((f.trapEvents || []).filter(e => e.type === 'ball').map(e => e.mouseId));
   for (const m of f.moves || []) if (m.reason === 'trap' && !ballHit.has(m.mouseId) && m.position) R.hatches.push({ i, p: m.position });
-  const last = R.stats.length ? R.stats[R.stats.length - 1] : { delivered: 0, evac: 0, lost: 0, dead: 0, causes: {} };
+  const last = R.stats.length ? R.stats[R.stats.length - 1] : { delivered: 0, evac: 0, lost: 0, dead: 0, kills: 0, hits: 0, causes: {} };
   const st = { ...last, causes: { ...last.causes } };
+  // Подсчёт попаданий и подтверждённых убийств по прошлым командам рывка (move -> arena)
+  if (R.lastMove && R.lastMove.turnNo === f.turnNo - 1) {
+    const targeted = {};
+    for (const c of R.lastMove.mice || []) {
+      if (c.target && moves[c.id]?.completed) (targeted[c.target] ||= []).push([c.id, moves[c.id]]);
+    }
+    for (const [eid, att] of Object.entries(targeted)) {
+      st.hits += att.length;
+      const pe = R.prevEnemies[eid];
+      if (!pe || !pe.position) continue;
+      const ef = pe.facing || 'up', ehp = pe.hp ?? 100, earmor = !!(pe.equipment && pe.equipment.armor);
+      const dmgs = att.map(([mid, mv]) => strikeDmg(mv.facing || R.prev[mid]?.facing || 'up', ef)).sort((a, b) => b - a);
+      const tot = (earmor ? dmgs.slice(1) : dmgs).reduce((s, v) => s + v, 0);
+      const posKey = `${pe.position[0]},${pe.position[1]}`;
+      const newBag = curBags.has(posKey) && !R.prevBags.has(posKey);
+      if (!curEnemies[eid] && (tot >= ehp || newBag)) {
+        st.kills++;
+        R.kills.push({ i, p: pe.position, id: eid, dmg: tot, coins: (pe.pocket || {}).coins || 0 });
+      }
+    }
+  }
   for (const [id, m] of Object.entries(R.prev)) {
     if (mice[id]) continue;
     const mv = moves[id] || {}; const coins = (m.pocket || {}).coins || 0;
@@ -184,7 +213,7 @@ function ingest(f) {
   }
   R.stats.push(st);
   for (const m of f.mice || []) (R.trails[m.id] ||= []).push([i, m.position[0], m.position[1]]);
-  R.prev = mice;
+  R.prev = mice; R.prevEnemies = curEnemies; R.prevBags = curBags;
 }
 
 async function poll() {
@@ -197,7 +226,11 @@ async function poll() {
     const was = R.frames.length;
     for (const line of text.split('\n')) {
       if (!line) continue;
-      try { const row = JSON.parse(line); if (row.kind === 'arena' && row.data) ingest(row.data); } catch (e) {}
+      try {
+        const row = JSON.parse(line);
+        if (row.kind === 'move' && row.data) R.lastMove = row.data;
+        else if (row.kind === 'arena' && row.data) ingest(row.data);
+      } catch (e) {}
     }
     if (R.frames.length !== was) {
       const s = $('slider'); s.max = R.frames.length - 1;
@@ -297,10 +330,12 @@ function render() {
     ctx.fillStyle = b.active === false ? 'rgba(179,107,255,.6)' : '#b36bff'; ctx.beginPath(); ctx.arc(x, y, rad * 1.2, 0, 7); ctx.fill();
     if (d) { ctx.strokeStyle = '#b36bff'; ctx.lineWidth = Math.max(1.5, s * .3); ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + d[0] * 6 * s, y + d[1] * 6 * s); ctx.stroke(); }
   }
-  // гибели и эвакуации
+  // гибели, убийства и эвакуации
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for (const dd of R.deaths) if (dd.i <= i && dd.i > i - 300) { const [x, y] = W2S(dd.p[0], dd.p[1]);
     ctx.font = `${Math.max(12, s * 1.4)}px sans-serif`; ctx.fillStyle = dd.cause === 'отзыв' ? '#8a94a3' : '#ff3b3b'; ctx.fillText(dd.cause === 'отзыв' ? '↺' : '☠', x, y); }
+  for (const kk of R.kills) if (kk.i <= i && kk.i > i - 300) { const [x, y] = W2S(kk.p[0], kk.p[1]);
+    ctx.font = `${Math.max(13, s * 1.5)}px sans-serif`; ctx.fillStyle = '#ffd23f'; ctx.fillText('⚔', x, y); }
   for (const ev of R.evacs) if (ev.i <= i) { const [x, y] = W2S(ev.p[0], ev.p[1]); ctx.font = `${Math.max(14, s * 1.6)}px sans-serif`; ctx.fillStyle = '#3ddc84'; ctx.fillText('★', x, y); }
   // наши мыши
   for (const m of f.mice || []) {
@@ -320,13 +355,18 @@ function dist(p) { return R.center ? Math.hypot(p[0] - R.center[0], p[1] - R.cen
 function panel(i) {
   const f = R.frames[i], st = R.stats[i];
   $('turn').textContent = f.turnNo; $('frameInfo').textContent = `кадр ${i + 1}/${R.frames.length}`;
-  $('sDelivered').textContent = st.delivered; $('sEvac').textContent = st.evac; $('sLost').textContent = st.lost; $('sDead').textContent = st.dead;
+  $('sDelivered').textContent = st.delivered; $('sEvac').textContent = st.evac;
+  $('sKills').textContent = st.kills; $('sHits').textContent = st.hits;
+  $('sLost').textContent = st.lost; $('sDead').textContent = st.dead;
   $('causes').textContent = Object.entries(st.causes).map(([k, v]) => `${k}: ${v}`).join(' · ');
   $('mice').innerHTML = (f.mice || []).map(m => { const d = dist(m.position);
     return `<tr><td>${m.id.slice(0, 6)}</td><td style="color:${m.hp > 60 ? 'inherit' : m.hp > 30 ? '#ffb347' : '#ff5c5c'}">${Math.round(m.hp)}</td><td>${(m.pocket || {}).coins || 0}</td><td>${d == null ? '–' : Math.round(d)}</td></tr>`; }).join('') || '<tr><td colspan="4" class="ev">нет мышей на карте</td></tr>';
-  const evs = [...R.deaths.map(d => ({ ...d, kind: d.cause === 'отзыв' ? 'отзыв' : 'гибель' })), ...R.evacs.map(e => ({ ...e, kind: 'эвакуация' }))]
-    .filter(e => e.i <= i).sort((a, b) => b.i - a.i).slice(0, 12);
-  $('events').innerHTML = evs.map(e => `<div class="ev">ход ${R.frames[e.i].turnNo}: <b>${e.kind}</b> ${e.id.slice(0, 6)}${e.cause && e.kind === 'гибель' ? ' (' + e.cause + ')' : ''}${e.coins ? ', монет ' + e.coins : ''}</div>`).join('') || '<div class="ev">пока ничего</div>';
+  const evs = [
+    ...R.deaths.map(d => ({ ...d, kind: d.cause === 'отзыв' ? 'отзыв' : 'гибель' })),
+    ...R.kills.map(k => ({ ...k, kind: 'убийство', cause: `−${k.dmg} HP` })),
+    ...R.evacs.map(e => ({ ...e, kind: 'эвакуация' })),
+  ].filter(e => e.i <= i).sort((a, b) => b.i - a.i).slice(0, 12);
+  $('events').innerHTML = evs.map(e => `<div class="ev">ход ${R.frames[e.i].turnNo}: <b>${e.kind}</b> ${e.id.slice(0, 6)}${e.cause && (e.kind === 'гибель' || e.kind === 'убийство') ? ' (' + e.cause + ')' : ''}${e.coins ? ', монет ' + e.coins : ''}</div>`).join('') || '<div class="ev">пока ничего</div>';
   $('hud').textContent = `масштаб ${view.s.toFixed(2)} · ${R.id}`;
 }
 
