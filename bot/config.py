@@ -32,6 +32,7 @@ class Config:
     record_dir: Path | None
     dry_run: bool
     proxy: str | None = None
+    strategy_profile: str = "baseline"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -49,4 +50,5 @@ class Config:
             record_dir=Path(record) if record else None,
             dry_run=os.environ.get("DATS_DRY_RUN", "0") == "1",
             proxy=os.environ.get("DATS_PROXY") or None,
+            strategy_profile=os.environ.get("STRATEGY_PROFILE") or os.environ.get("DATS_STRATEGY_PROFILE", "baseline"),
         )

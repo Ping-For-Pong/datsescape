@@ -1,7 +1,7 @@
 """Режимы бота для достижений финала (решение в issue #16).
 
 normal — обычная игра.
-ring   — семь мышей держатся группой и охотятся на внешнем кольце (режим по умолчанию).
+ring   — раунд 1 «Бег по кругу»: одна мышь бегает по внешнему кольцу, остальные играют обычно.
 balls  — раунд 3: мыши без монет подставляются под шары, если шар рядом.
 lucky  — раунд 2 «Счастливчик» (77 место): ЗАГОТОВКА, пока ведёт себя как normal.
 
@@ -38,7 +38,7 @@ def read_mode() -> str:
         mode = MODE_FILE.read_text(encoding="utf-8").strip().lower()
     except OSError:
         pass
-    mode = mode or os.environ.get("DATS_MODE", "ring").strip().lower()
+    mode = mode or os.environ.get("DATS_MODE", "normal").strip().lower()
     if mode not in MODES:
         log.warning("Неизвестный режим %r, использую normal", mode)
         return "normal"

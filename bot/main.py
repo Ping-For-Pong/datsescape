@@ -29,9 +29,9 @@ def run() -> None:
     )
     cfg = Config.from_env()
     api = GameApi(cfg.base_url, cfg.token, cfg.rps, cfg.record_dir, cfg.proxy)
-    strategy = Strategy()
+    strategy = Strategy(cfg.strategy_profile)
     last_turn: tuple[str, int] | None = None
-    log.info("Старт: %s (dry_run=%s)", cfg.base_url, cfg.dry_run)
+    log.info("Старт: %s (dry_run=%s, profile=%s)", cfg.base_url, cfg.dry_run, strategy.profile.name)
 
     while True:
         try:

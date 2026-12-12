@@ -5,7 +5,7 @@
 
 * фаза СБОРА — мыши собирают добычу и исследуют карту;
 * фаза ВОЗВРАТА — все идут к выходу, подбирая добычу только по пути;
-* ОТЗЫВ — если на карте ≤3 мыши и ждать их дольше, чем стоит штраф, отзываем.
+* ОТЗЫВ — если на карте ≤2 мыши и ждать их дольше, чем стоит штраф, отзываем.
 
 Фаза возврата включается, когда «готовы» (полны или уже ушли) RETURN_DONE_SHARE
 отряда, когда поход длится дольше MAX_EXPEDITION_TURNS, или когда до конца раунда
@@ -52,13 +52,19 @@ class Expedition:
     total_turns: int = 0
     total_coins_out: int = 0
     _coins_prev: dict[str, int] = field(default_factory=dict)
+    # Параметры профиля стратегии (baseline = прежние константы); задаёт Strategy.
+    return_done_share: float = RETURN_DONE_SHARE
+    max_expedition_turns: int = MAX_EXPEDITION_TURNS
+    max_recall_coins: int = MAX_RECALL_COINS
 
     def update(self, w: World, eta: dict[str, float], round_turns: int) -> None:
         if w.round_id != self.round_id:
             threshold = self.recall_threshold
+            prof = (self.return_done_share, self.max_expedition_turns, self.max_recall_coins)
             self.__init__()
             self.round_id = w.round_id
             self.recall_threshold = threshold
+            self.return_done_share, self.max_expedition_turns, self.max_recall_coins = prof
         ids = {m.id for m in w.mice}
 
         if ids and not self.prev_ids:
@@ -87,8 +93,8 @@ class Expedition:
             turns_left = round_turns - w.turn
             max_eta = max(eta.values(), default=0)
             if (
-                done >= RETURN_DONE_SHARE * max(1, self.initial)
-                or age >= MAX_EXPEDITION_TURNS
+                done >= self.return_done_share * max(1, self.initial)
+                or age >= self.max_expedition_turns
                 or depleted  # отряд выбит: выживших отзываем (если выгодно), новый отряд — 5 мышей
                 or turns_left <= max_eta + END_MARGIN
             ):
@@ -112,7 +118,7 @@ class Expedition:
         # Не отзываем первопроходца, если он уже близко к неизвестному выходу — пусть откроет его.
         if w.exit is None and max_eta < 25 and w.guess_exit() is not None and len(w.passable) > 500:
             return False
-        if sum(m.coins for m in w.mice) > MAX_RECALL_COINS:
+        if sum(m.coins for m in w.mice) > self.max_recall_coins:
             return False  # груз при отзыве сгорает — с заметным грузом не отзываем
         # Не сбрасываем поход, если мышь уже глубоко пробилась к центру или выжила здоровая пара!
         center = w.guess_exit()
