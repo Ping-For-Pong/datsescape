@@ -250,6 +250,9 @@ def plan_attacks(w: World, mice: list[Mouse], danger: set[Cell]) -> tuple[dict[s
     for m in mice:
         if m.id in used_mice or m.dash_cooldown > 0:
             continue
+        # Раненая мышь (<=45 HP без брони) не лезет в нелетальный размен — не дарим врагу бесплатный килл!
+        if m.hp <= 45 and not m.has_armor:
+            continue
         # Не лезем в нелетальную разменную драку с почти полным карманом, если мало HP.
         if m.coins >= 4 and m.hp <= 50:
             continue

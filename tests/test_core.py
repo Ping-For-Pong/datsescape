@@ -997,3 +997,53 @@ def test_branch_loyalty_finishes_local_frontier_instead_of_reversing():
     }
     cmd = st.decide(arena)[0]
     assert cmd["path"][-1][0] <= 10  # дожала левую границу и прошла в неизвестность, а не развернулась направо!
+
+
+def test_low_hp_mouse_seeks_cheese_over_chasing_enemy():
+    """Раненая мышь (25 HP, 0 сыра) идёт за сыром, а не бросается в драку с врагом."""
+    cells = [[x, 5] for x in range(0, 20)]
+    arena = {
+        "roundId": "low_ch", "turnNo": 10, "cells": cells, "walls": [],
+        "cheese": [[2, 5, 1]],
+        "mice": [{"id": "m1", "position": [6, 5], "facing": "right", "speed": 5, "hp": 25,
+                  "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [16, 5], "facing": "right", "hp": 100, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert cmd["path"][-1] == [2, 5]
+
+
+def test_low_hp_mouse_retreats_instead_of_nonlethal_trade():
+    """Мышь с 20 HP (без брони и сыра) не прыгает в нелетальный размен против 100-HP врага, а отходит."""
+    cells = [[x, 5] for x in range(0, 18)]
+    arena = {
+        "roundId": "low_ret", "turnNo": 10, "cells": cells, "walls": [],
+        "mice": [{"id": "m1", "position": [10, 5], "facing": "right", "speed": 5, "hp": 20,
+                  "dashCooldown": 0, "pocket": {"coins": 0, "cheese": 0}, "equipment": {}}],
+        "enemy": [{"id": "e1", "position": [14, 5], "facing": "right", "hp": 100, "speed": 5,
+                   "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m1"]}],
+    }
+    cmd = Strategy().decide(arena)[0]
+    assert "target" not in cmd
+    assert cmd["path"][-1][0] < 10  # отошла от врага влево!
+
+
+def test_outnumbered_wounded_remnant_recalls_instead_of_feeding_kills(monkeypatch):
+    """Если осталась раненая мышь с 0 монет в окружении врагов — отзываем, а не дарим врагам килл."""
+    import bot.expedition as ex
+    import bot.modes as modes
+    monkeypatch.setattr(modes, "MODE_FILE", Path("__nonexistent__"))
+    monkeypatch.setattr(ex, "DEFAULT_INCOME", 50.0)
+    st = Strategy()
+    st.decide(_corridor_arena(1, [(f"m{i}", 35, 0) for i in range(5)]))
+    a2 = _corridor_arena(2, [("m0", 35, 0)])
+    a2["mice"][0]["hp"] = 20
+    a2["enemy"] = [
+        {"id": "e1", "position": [30, 0], "facing": "right", "hp": 100, "speed": 5,
+         "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m0"]},
+        {"id": "e2", "position": [31, 0], "facing": "right", "hp": 100, "speed": 5,
+         "immunityTurns": 0, "dashCooldown": 0, "pocket": {}, "equipment": {}, "seenBy": ["m0"]},
+    ]
+    st.decide(a2)
+    assert st.want_recall

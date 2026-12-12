@@ -32,8 +32,9 @@ log = logging.getLogger("bot.strategy")
 ROUND_TURNS = int(os.environ.get("DATS_ROUND_TURNS", "900"))
 HEAL_BELOW = 60  # лечимся, если есть сыр: 50 HP убивает любой люк
 LOW_HP = 50
+LOW_COMBAT_HP = 45  # с таким HP и меньше (без брони) выходим из драки, ищем сыр и держимся проверенных клеток
 FRESH_COST = 1.4  # слегка предпочитаем проверенные клетки, но не боимся идти вперёд
-RISK_COST = 3.5  # раненая мышь сильнее держится проверенных клеток
+RISK_COST = 2.1  # < INWARD_K * 0.707 (2.26): раненая мышь тянется к проверенным путям, но всегда идёт к центру!
 TRAP_COOLDOWN_COST = 25.0
 BALL_SOFT_COST = 18.0
 MAX_BALL_WAIT = 3  # покрывает полный 3-ходовый цикл короткого шара, потом жёстко обходим
@@ -47,8 +48,8 @@ STUCK_WINDOW = 8
 IGNORED_FRONTIER_TTL = 20
 EXIT_MARGIN = 15
 UNKNOWN_EXIT_ETA = 40.0
-INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.0"))
-BRANCH_LOYALTY_BONUS = 25.0  # не бросаем открытую ветку перед носом ради разворота назад без явного выигрыша
+INWARD_K = float(os.environ.get("DATS_INWARD_K", "3.2"))
+BRANCH_LOYALTY_BONUS = 28.0  # не бросаем открытую ветку перед носом ради разворота назад без явного выигрыша
 BRANCH_LOYALTY_TTL = 20
 BRANCH_NEAR_RADIUS = 4
 
@@ -482,6 +483,17 @@ class Strategy:
             fresh_cost=FRESH_COST, trap_cost=TRAP_COOLDOWN_COST,
             query_cells=query, soft_danger=soft_danger, soft_cost=BALL_SOFT_COST,
         )
+        need_wounded = any(m.hp <= LOW_HP for m in w.mice)
+        wounded_field = (
+            multi_source_dijkstra(
+                seeds, allowed, trodden, trap_all,
+                fresh_cost=RISK_COST, trap_cost=TRAP_COOLDOWN_COST,
+                query_cells={m.pos for m in w.mice if m.hp <= LOW_HP},
+                soft_danger=soft_danger, soft_cost=BALL_SOFT_COST,
+            )
+            if need_wounded
+            else None
+        )
 
         # Оценка пути до выхода и обновление похода/отзыва.
         eta: dict[str, float] = {}
@@ -506,16 +518,36 @@ class Strategy:
                 fresh_cost=FRESH_COST, trap_cost=TRAP_COOLDOWN_COST,
                 query_cells=query, soft_danger=soft_danger, soft_cost=BALL_SOFT_COST,
             )
+            wounded_field = (
+                multi_source_dijkstra(
+                    seeds, allowed, trodden, trap_all,
+                    fresh_cost=RISK_COST, trap_cost=TRAP_COOLDOWN_COST,
+                    query_cells={m.pos for m in w.mice if m.hp <= LOW_HP},
+                    soft_danger=soft_danger, soft_cost=BALL_SOFT_COST,
+                )
+                if need_wounded
+                else None
+            )
 
         prey = self._update_enemy_memory()
+        fighters = sum(1 for m in w.mice if m.hp > LOW_COMBAT_HP or m.has_armor)
+        near_enemies = sum(
+            1
+            for ep, _, _, _, _ in prey
+            if any(abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 12 for m in w.mice)
+        )
+        outnumbered = near_enemies >= fighters + 2
         enemy_nearby = any(
             abs(ep[0] - m.pos[0]) + abs(ep[1] - m.pos[1]) <= 18
             for ep, _, _, _, _ in prey
             for m in w.mice
         )
+        all_wounded = bool(w.mice) and all(m.hp <= LOW_HP for m in w.mice)
         runner = self.ring.pick(w) if self.mode == "ring" else None
-        # Не отзываем, пока рядом есть враги (сначала дорезаем и забираем очки!).
-        self.want_recall = bool(self.expedition.recall_now and runner is None and not enemy_nearby)
+        # Не отзываем, пока рядом есть враги И мы способны их дорезать; но в меньшинстве или с раненым огрызком
+        # сразу отзываем, чтобы не дарить врагам бесплатные киллы и быстрее выйти полным отрядом 5×100 HP!
+        keep_fighting = enemy_nearby and not outnumbered and not all_wounded
+        self.want_recall = bool(self.expedition.recall_now and runner is None and not keep_fighting)
 
         # --- ШАГ 1: АТАКУЮЩИЕ РЫВКИ СТАИ (ПРИОРИТЕТ №1!) ---
         attack_cmds: dict[str, dict] = {}
@@ -544,7 +576,7 @@ class Strategy:
                 self._ends.add(tuple(p[-2]) if len(p) >= 2 else m.pos)
                 continue
             if self.mode == "normal":
-                if m.hp <= HEAL_BELOW and m.cheese > 0:
+                if (m.hp <= HEAL_BELOW and m.cheese > 0) or (m.hp <= 75 and m.cheese >= 2):
                     pre_cmds[m.id] = {"id": m.id, "heal": 1}
                     self._ends.add(m.pos)
                     continue
@@ -571,9 +603,12 @@ class Strategy:
             elif self.mode == "balls":
                 cmd = ball_hunt(w, m, safe_simple, danger)
             if cmd is None:
+                m_pot, m_nxt, m_src = (
+                    wounded_field if (m.hp <= LOW_HP and wounded_field is not None) else (pot, nxt, src)
+                )
                 cmd = self._decide_mouse(
-                    m, pot, nxt, src, exit_cell, exit_cells, reachable_exits,
-                    prey, danger, danger_next, active_traps, trap_all, temp_blocked,
+                    m, m_pot, m_nxt, m_src, exit_cell, exit_cells, reachable_exits,
+                    prey, outnumbered, danger, danger_next, active_traps, trap_all, temp_blocked,
                     allowed, trodden, usable_fr, claimed, claimed_flanks, eta[m.id],
                 )
             if cmd:
@@ -609,6 +644,7 @@ class Strategy:
         exit_cells: set[Cell],
         reachable_exits: set[Cell],
         prey: list[tuple[Cell, str, float, int, int]],
+        outnumbered: bool,
         danger: set[Cell],
         danger_next: set[Cell],
         active_traps: set[Cell],
@@ -666,6 +702,45 @@ class Strategy:
                 if cmd is not None:
                     return cmd
 
+        # 1б. РАНЕНАЯ МЫШЬ (<=50 HP, нет сыра): сначала ищем ближайший сыр/мешок для отхила!
+        if m.hp <= LOW_HP and m.cheese == 0 and not tight_home and not full_home:
+            cheese_target = self._pick_cheese_for_heal(m, local_dist, claimed, danger_next)
+            if cheese_target is not None:
+                cmd = self._go_from_tree(m, local_tree, cheese_target, claimed)
+                if cmd is not None:
+                    return cmd
+
+        # 1в. Критически раненая мышь (<=45 HP без брони) не лезет в ближний бой:
+        #     если враг с готовым рывком рядом (<=9 клеток) — отходим по проверенным клеткам!
+        if m.hp <= LOW_COMBAT_HP and not m.has_armor and w.enemies:
+            near_threats = [
+                cell(e["position"])
+                for e in w.enemies
+                if e.get("position") is not None
+                and manhattan(m.pos, cell(e["position"])) <= 9
+                and int(e.get("dashCooldown", 0) or 0) <= 1
+            ]
+            if near_threats:
+                retreat_cands = [
+                    c for c in local_tree
+                    if c in w.passable and c != m.pos and c not in self._ends and c not in danger_next
+                ]
+                if retreat_cands:
+                    best_retreat = max(
+                        retreat_cands,
+                        key=lambda c: (
+                            min(manhattan(c, ep) for ep in near_threats)
+                            + (3.0 if w.is_trodden(c) else 0.0)
+                            - local_dist[c] * 0.1
+                        ),
+                    )
+                    if min(manhattan(best_retreat, ep) for ep in near_threats) > min(
+                        manhattan(m.pos, ep) for ep in near_threats
+                    ):
+                        cmd = self._go_from_tree(m, local_tree, best_retreat, claimed)
+                        if cmd is not None:
+                            return cmd
+
         # 2. Срочно подбираем мешок убитого врага прямо под ногами (≤4 шагов), прежде чем гнаться дальше!
         if not tight_home and not full_home:
             bag_near = self._pick_loot(
@@ -676,9 +751,11 @@ class Strategy:
                 if cmd is not None:
                     return cmd
 
-        # 3. ОХОТА СТАИ НА ВРАГОВ: сближаемся и окружаем любого видимого/недавнего врага!
-        if prey and not tight_home and not full_home:
-            chase_cmd = plan_chase(w, m, prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks)
+        # 3. ОХОТА СТАИ НА ВРАГОВ: здоровые мыши окружают врага; в жёстком меньшинстве охотимся только на раненых (<=50 HP).
+        can_hunt = m.hp > LOW_COMBAT_HP or m.has_armor
+        hunt_prey = [p for p in prey if p[2] <= 50] if outnumbered else prey
+        if can_hunt and hunt_prey and not tight_home and not full_home:
+            chase_cmd = plan_chase(w, m, hunt_prey, danger, active_traps, temp_blocked, self._ends, claimed_flanks)
             if chase_cmd is not None:
                 return chase_cmd
 
@@ -752,6 +829,25 @@ class Strategy:
             )
             return self._go_from_tree(m, local_tree, target, claimed)
         return None
+
+    def _pick_cheese_for_heal(
+        self,
+        m: Mouse,
+        local_dist: dict[Cell, float],
+        claimed: set[Cell],
+        danger_next: set[Cell],
+    ) -> Cell | None:
+        """Для раненой мыши без сыра: ищем ближайший видимый сыр (приоритет выше охоты и монет)."""
+        w = self.world
+        best: tuple[float, Cell] | None = None
+        for c in w.cheese:
+            if c in claimed or c in danger_next:
+                continue
+            d = local_dist.get(c)
+            if d is not None and d > 0:
+                if best is None or d < best[0]:
+                    best = (d, c)
+        return best[1] if best is not None else None
 
     def _pick_loot(
         self,
