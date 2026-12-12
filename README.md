@@ -53,10 +53,22 @@ python -m tools.ping test   # доступен ли сервер и какая �
 python -m tools.rounds      # расписание раундов
 python -m bot.main          # запуск бота
 pytest -q && ruff check .   # перед каждым PR
+
+.venv\Scripts\python -m ml.train              # запуск ml тренировки
+
+.venv\Scripts\python -m ml.train --eval-best  # запуск лучшего генома
 ```
 
 Реплеи пишутся в `records/<roundId>.jsonl`. Визуализация (живая, следит за текущим раундом, и реплеи прошлых):
 `python -m tools.viz_server` → http://127.0.0.1:8765. Короткая текстовая сводка: `python -m tools.live`.
+
+Для ночного запуска с мониторингом и проверенным перезапуском:
+```bash
+python -m tools.watch
+```
+Останавливайте предыдущий экземпляр бота перед запуском watcher. Он печатает сводку `records/`,
+проверяет изменения в `bot/**/*.py` и перезапускает бота после успешных `pytest -q` и `ruff check .`.
+Если проверки не пройдены, watcher не перезапускает работающий процесс; он не меняет код и не читает `.env`.
 
 ## Структура
 
